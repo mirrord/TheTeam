@@ -573,6 +573,170 @@ def test_telegram_refuses_concurrent_turn_while_busy() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Telegram — network resilience ("Bad Gateway" and friends)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def _no_retry_delay(monkeypatch):
+    """Make send-retry backoff instant so tests don't sleep."""
+    import talos.interfaces.telegram as tg
+
+    monkeypatch.setattr(tg, "_SEND_RETRY_BASE_DELAY", 0.0)
+    monkeypatch.setattr(tg, "_RESTART_BASE_DELAY", 0.0)
+    return tg
+
+
+def test_telegram_send_retry_recovers_from_bad_gateway(_no_retry_delay) -> None:
+    from telegram.error import NetworkError
+
+    calls: list[int] = []
+
+    async def flaky():
+        calls.append(1)
+        if len(calls) < 3:
+            raise NetworkError("Bad Gateway")
+        return "ok"
+
+    result = asyncio.run(_no_retry_delay._retry_telegram_call(flaky, "test send"))
+    assert result == "ok"
+    assert len(calls) == 3
+
+
+def test_telegram_send_retry_does_not_retry_bad_request(_no_retry_delay) -> None:
+    """BadRequest subclasses NetworkError but is permanent — never retry it."""
+    from telegram.error import BadRequest
+
+    factory = AsyncMock(side_effect=BadRequest("Message is too long"))
+    with pytest.raises(BadRequest):
+        asyncio.run(_no_retry_delay._retry_telegram_call(factory, "test send"))
+    assert factory.await_count == 1
+
+
+def test_telegram_send_retry_gives_up_after_max_attempts(_no_retry_delay) -> None:
+    from telegram.error import NetworkError
+
+    factory = AsyncMock(side_effect=NetworkError("Bad Gateway"))
+    with pytest.raises(NetworkError, match="Bad Gateway"):
+        asyncio.run(_no_retry_delay._retry_telegram_call(factory, "test send"))
+    assert factory.await_count == _no_retry_delay._SEND_MAX_ATTEMPTS
+
+
+def test_telegram_send_retry_honours_retry_after(_no_retry_delay, monkeypatch) -> None:
+    from telegram.error import RetryAfter
+
+    slept: list[float] = []
+
+    async def fake_sleep(seconds):
+        slept.append(seconds)
+
+    monkeypatch.setattr(_no_retry_delay.asyncio, "sleep", fake_sleep)
+    factory = AsyncMock(side_effect=[RetryAfter(3), "ok"])
+    assert asyncio.run(_no_retry_delay._retry_telegram_call(factory, "x")) == "ok"
+    assert slept == [3.0]
+
+
+def test_telegram_reply_survives_transient_bad_gateway(_no_retry_delay) -> None:
+    """A 502 while delivering the agent's reply must not lose the reply."""
+    from telegram.error import NetworkError
+
+    agent = _make_agent()
+    iface = TelegramInterface(agent, TelegramConfig(bot_token="t"))
+    agent.send = lambda text, context_name=None, **kw: "reply text"  # type: ignore[assignment]
+
+    update = _make_update(7, "hi")
+    update.message.reply_text = AsyncMock(
+        side_effect=[NetworkError("Bad Gateway"), None]
+    )
+    asyncio.run(iface._handle_message(update, MagicMock()))
+
+    assert update.message.reply_text.await_count == 2
+    assert update.message.reply_text.await_args_list[-1].args == ("reply text",)
+    # The turn lock must be released so the next message can be handled.
+    assert not iface._turn_lock.locked()
+
+
+def test_telegram_photo_retry_reopens_file(_no_retry_delay, tmp_path) -> None:
+    """Retrying a photo upload must re-send the full file, not a drained handle."""
+    from telegram.error import NetworkError
+
+    img = tmp_path / "photo.png"
+    img.write_bytes(b"\x89PNG fake")
+    agent = _make_agent()
+    iface = TelegramInterface(agent, TelegramConfig(bot_token="t"))
+    agent.send = lambda text, context_name=None, **kw: "pic"  # type: ignore[assignment]
+    agent._pending_image_paths = [str(img)]
+
+    payloads: list[bytes] = []
+
+    async def reply_photo(photo):
+        payloads.append(photo.read())
+        if len(payloads) == 1:
+            raise NetworkError("Bad Gateway")
+
+    update = _make_update(8, "draw")
+    update.message.reply_photo = reply_photo
+    asyncio.run(iface._handle_message(update, MagicMock()))
+
+    assert payloads == [b"\x89PNG fake", b"\x89PNG fake"]
+
+
+def test_telegram_run_restarts_polling_after_bad_gateway(_no_retry_delay) -> None:
+    """If polling dies with a network error, run() rebuilds and reconnects."""
+    from telegram.error import NetworkError
+
+    iface = TelegramInterface(_make_agent(), TelegramConfig(bot_token="123:abc"))
+    apps: list[MagicMock] = []
+
+    def fake_build():
+        app = MagicMock()
+        if not apps:
+            app.run_polling.side_effect = NetworkError("Bad Gateway")
+        apps.append(app)
+        iface._allowed_updates = ["message", "message_reaction"]
+        return app
+
+    with patch.object(iface, "build_application", side_effect=fake_build):
+        iface.run()
+
+    assert len(apps) == 2
+    for app in apps:
+        kwargs = app.run_polling.call_args.kwargs
+        # Startup (get_me / delete_webhook) must retry instead of crashing.
+        assert kwargs["bootstrap_retries"] == -1
+        assert kwargs["allowed_updates"] == ["message", "message_reaction"]
+
+
+def test_telegram_run_does_not_retry_invalid_token(_no_retry_delay) -> None:
+    from telegram.error import InvalidToken
+
+    iface = TelegramInterface(_make_agent(), TelegramConfig(bot_token="123:abc"))
+    app = MagicMock()
+    app.run_polling.side_effect = InvalidToken()
+    with patch.object(iface, "build_application", return_value=app) as build:
+        with pytest.raises(InvalidToken):
+            iface.run()
+    assert build.call_count == 1
+
+
+def test_telegram_build_application_registers_error_handler() -> None:
+    iface = TelegramInterface(_make_agent(), TelegramConfig(bot_token="123:abc"))
+    app = iface.build_application()
+    assert iface._on_error in app.error_handlers
+
+
+def test_telegram_error_handler_logs_network_error_without_raising(caplog) -> None:
+    from telegram.error import NetworkError
+
+    iface = TelegramInterface(_make_agent(), TelegramConfig(bot_token="t"))
+    context = MagicMock()
+    context.error = NetworkError("Bad Gateway")
+    with caplog.at_level("WARNING", logger="talos.interfaces.telegram"):
+        asyncio.run(iface._on_error(None, context))
+    assert "Bad Gateway" in caplog.text
+
+
+# ---------------------------------------------------------------------------
 # Voice — only test the constructor wiring; full pipeline requires audio deps.
 # ---------------------------------------------------------------------------
 

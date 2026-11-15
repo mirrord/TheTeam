@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Awaitable, Callable, Optional, TypeVar
 
 from pithos.agent import Agent
 
@@ -26,6 +27,87 @@ _CONFIRM_TIMEOUT_SECONDS = 300.0
 #: permission answer can never be mistaken for (or double-counted as) a chat
 #: message to the agent.
 _APPROVE_REACTION = "\U0001f44d"  # 👍
+
+#: Outgoing Telegram API calls (replies, uploads, prompts) are retried on
+#: transient network failures such as HTTP 502 "Bad Gateway" so a reply produced
+#: by a long agent turn is not lost to a momentary outage.
+_SEND_MAX_ATTEMPTS = 5
+_SEND_RETRY_BASE_DELAY = 1.0
+_SEND_RETRY_MAX_DELAY = 30.0
+
+#: Backoff between full reconnects when polling dies with a network error.
+_RESTART_BASE_DELAY = 2.0
+_RESTART_MAX_DELAY = 60.0
+#: A polling session that lasted at least this long resets the backoff.
+_RESTART_HEALTHY_SECONDS = 60.0
+
+#: How long a worker thread waits for a confirmation prompt to be delivered
+#: (covers every send retry above).
+_PROMPT_SEND_TIMEOUT_SECONDS = 120.0
+
+_T = TypeVar("_T")
+
+
+def _retry_after_seconds(exc: Exception) -> float:
+    """Return the wait requested by a ``RetryAfter`` error, in seconds."""
+    value = getattr(exc, "_retry_after", None)
+    if value is None:
+        value = getattr(exc, "retry_after", 0)
+    if hasattr(value, "total_seconds"):
+        return float(value.total_seconds())
+    return float(value or 0)
+
+
+async def _retry_telegram_call(
+    factory: Callable[[], Awaitable[_T]], description: str
+) -> _T:
+    """Await ``factory()``, retrying transient Telegram network failures.
+
+    *factory* must build a fresh awaitable on each call (e.g. reopen any file
+    being uploaded). ``RetryAfter`` flood-control waits are honoured; other
+    ``NetworkError``s (502 Bad Gateway, timeouts, dropped connections) back
+    off exponentially. ``BadRequest`` subclasses ``NetworkError`` but is a
+    permanent failure, so it — like every other error — propagates at once.
+    """
+    from telegram.error import BadRequest, NetworkError, RetryAfter  # type: ignore
+
+    delay = _SEND_RETRY_BASE_DELAY
+    for attempt in range(1, _SEND_MAX_ATTEMPTS + 1):
+        try:
+            return await factory()
+        except BadRequest:
+            raise
+        except (RetryAfter, NetworkError) as exc:
+            if attempt >= _SEND_MAX_ATTEMPTS:
+                logger.error(
+                    "Telegram %s failed after %d attempts: %s",
+                    description,
+                    attempt,
+                    exc,
+                )
+                raise
+            if isinstance(exc, RetryAfter):
+                wait = _retry_after_seconds(exc)
+            else:
+                wait = delay
+                delay = min(delay * 2, _SEND_RETRY_MAX_DELAY)
+            logger.warning(
+                "Telegram %s failed (%s); retrying in %.1fs (attempt %d/%d)",
+                description,
+                exc,
+                wait,
+                attempt,
+                _SEND_MAX_ATTEMPTS,
+            )
+            await asyncio.sleep(wait)
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+async def _reply_text(update: Any, text: str) -> Any:
+    """Send *text* as a reply to *update*, retrying transient failures."""
+    return await _retry_telegram_call(
+        lambda: update.message.reply_text(text), "reply"
+    )
 
 
 @dataclass
@@ -88,8 +170,8 @@ class TelegramInterface:
     async def _start(self, update: Any, _context: Any) -> None:
         user = update.effective_user
         self._ensure_context(user.id)
-        await update.message.reply_text(
-            f"Hi {user.first_name}! I'm Talos. Send me a message to chat."
+        await _reply_text(
+            update, f"Hi {user.first_name}! I'm Talos. Send me a message to chat."
         )
 
     async def _handle_message(self, update: Any, _context: Any) -> None:
@@ -101,10 +183,11 @@ class TelegramInterface:
         # message. A text message while an approval is pending is never treated
         # as the answer (nor as a new turn) — it would otherwise be ambiguous.
         if self._has_pending_confirm(user.id):
-            await update.message.reply_text(
+            await _reply_text(
+                update,
                 "\u23f3 I'm waiting for your permission on a tool call. React "
                 f"{_APPROVE_REACTION} to that prompt to allow it, or with any "
-                "other reaction to deny it."
+                "other reaction to deny it.",
             )
             return
         # Serialize agent turns. While a turn is in flight the agent may be
@@ -112,9 +195,10 @@ class TelegramInterface:
         # running a system command such as "system reset" against the context
         # mid-turn) would touch the shared agent concurrently. Refuse instead.
         if not self._turn_lock.acquire(blocking=False):
-            await update.message.reply_text(
+            await _reply_text(
+                update,
                 "\u23f3 I'm still working on your previous message — please wait "
-                "for it to finish."
+                "for it to finish.",
             )
             return
         try:
@@ -133,7 +217,7 @@ class TelegramInterface:
         if system_response is not None:
             if self.show:
                 print(system_response, flush=True)
-            await update.message.reply_text(system_response)
+            await _reply_text(update, system_response)
             return
         if self.show:
             print(f"\n[{user.first_name} ({user.id})] {text}", flush=True)
@@ -149,7 +233,7 @@ class TelegramInterface:
             logger.exception("Agent send failed for user %s", user.id)
             if self.show:
                 print(f"[error] {exc}", flush=True)
-            await update.message.reply_text(f"[error] {exc}")
+            await _reply_text(update, f"[error] {exc}")
             return
         # Strip tool-call syntax so users see a clean reply.
         response = clean_agent_response(response)
@@ -162,8 +246,10 @@ class TelegramInterface:
                 logger.warning("Generated image not found, skipping: %s", image_path)
                 continue
             try:
-                with p.open("rb") as fh:
-                    await update.message.reply_photo(photo=fh)
+                await _retry_telegram_call(
+                    lambda p=p: self._upload(p, update.message.reply_photo, "photo"),
+                    "photo upload",
+                )
             except Exception as exc:
                 logger.warning("Failed to send image %s: %s", image_path, exc)
         # Send the full contents of any reports generated during the
@@ -179,7 +265,7 @@ class TelegramInterface:
             except (OSError, UnicodeDecodeError) as exc:
                 logger.warning("Failed to read report %s: %s", report_path, exc)
                 continue
-            await update.message.reply_text(f"\U0001f4c4 Report: {p.name}")
+            await _reply_text(update, f"\U0001f4c4 Report: {p.name}")
             await self._send_chunked(update, content)
         # Surface attachment-only artifacts (e.g. the coding harness report) as
         # file attachments WITHOUT dumping their contents — the user gets the
@@ -192,17 +278,29 @@ class TelegramInterface:
                 )
                 continue
             try:
-                with p.open("rb") as fh:
-                    await update.message.reply_document(document=fh, filename=p.name)
+                await _retry_telegram_call(
+                    lambda p=p: self._upload(
+                        p, update.message.reply_document, "document", filename=p.name
+                    ),
+                    "document upload",
+                )
             except Exception as exc:
                 logger.warning("Failed to send attachment %s: %s", attachment_path, exc)
+
+    @staticmethod
+    async def _upload(
+        path: Path, send: Callable[..., Awaitable[Any]], field_name: str, **kwargs: Any
+    ) -> Any:
+        """Upload *path* via *send*, opening a fresh handle for every attempt."""
+        with path.open("rb") as fh:
+            return await send(**{field_name: fh}, **kwargs)
 
     @staticmethod
     async def _send_chunked(update: Any, text: str, chunk_size: int = 4000) -> None:
         """Send ``text`` as one or more Telegram messages under the 4096-char cap."""
         for i in range(0, len(text) or 1, chunk_size):
             chunk = text[i : i + chunk_size] or "(no response)"
-            await update.message.reply_text(chunk)
+            await _reply_text(update, chunk)
 
     # ------------------------------------------------------------------
     # Tool-confirmation bridge
@@ -262,7 +360,7 @@ class TelegramInterface:
         """
 
         async def _send_and_register(prompt: str) -> tuple[tuple[int, int], _PendingConfirm]:
-            msg = await update.message.reply_text(prompt)
+            msg = await _reply_text(update, prompt)
             key = (msg.chat_id, msg.message_id)
             pending = _PendingConfirm(user_id=user_id)
             # Registered on the event loop, which also runs the reaction
@@ -278,12 +376,15 @@ class TelegramInterface:
                 f"React {_APPROVE_REACTION} to this message to allow it, or with "
                 "any other reaction to deny it."
             )
+            future = asyncio.run_coroutine_threadsafe(
+                _send_and_register(prompt), loop
+            )
             try:
-                future = asyncio.run_coroutine_threadsafe(
-                    _send_and_register(prompt), loop
-                )
-                key, pending = future.result(timeout=30)
+                key, pending = future.result(timeout=_PROMPT_SEND_TIMEOUT_SECONDS)
             except Exception as exc:  # pragma: no cover - network guard
+                # Cancel so a late delivery can't register an orphaned prompt
+                # that would block this user's messages forever.
+                future.cancel()
                 logger.warning("Failed to send confirmation prompt: %s", exc)
                 return False
             got_reply = pending.event.wait(timeout=_CONFIRM_TIMEOUT_SECONDS)
@@ -376,16 +477,69 @@ class TelegramInterface:
             MessageHandler(filters.TEXT & ~filters.COMMAND, self._handle_message)
         )
         app.add_handler(MessageReactionHandler(self._handle_reaction))
+        app.add_error_handler(self._on_error)
         # Telegram only delivers ``message_reaction`` updates when explicitly
         # requested via ``allowed_updates``.
         self._allowed_updates = Update.ALL_TYPES
         return app
 
+    async def _on_error(self, update: Any, context: Any) -> None:
+        """Log errors raised by handlers instead of letting them go unhandled."""
+        from telegram.error import BadRequest, NetworkError  # type: ignore
+
+        err = getattr(context, "error", None)
+        if isinstance(err, NetworkError) and not isinstance(err, BadRequest):
+            logger.warning("Telegram network error while handling an update: %s", err)
+        else:
+            logger.error(
+                "Unhandled error while handling a Telegram update", exc_info=err
+            )
+
     def run(self) -> None:
-        """Start polling. Blocks until Ctrl+C."""
-        app = self.build_application()
+        """Start polling. Blocks until Ctrl+C.
+
+        Polling is supervised: transient network failures (e.g. HTTP 502 "Bad
+        Gateway") during startup are retried indefinitely, and if the polling
+        session ever dies from a network error the application is rebuilt and
+        reconnected with exponential backoff. A bad token aborts immediately.
+        """
+        from telegram.error import BadRequest, NetworkError  # type: ignore
+
         print("Talos telegram bot started. Press Ctrl+C to exit.")
-        app.run_polling(allowed_updates=self._allowed_updates)
+        delay = _RESTART_BASE_DELAY
+        while True:
+            app = self.build_application()
+            # run_polling closes its event loop on exit, so every (re)start
+            # needs a fresh one.
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            started = time.monotonic()
+            try:
+                # bootstrap_retries=-1: retry get_me/delete_webhook forever
+                # rather than crashing on a startup "Bad Gateway".
+                app.run_polling(
+                    allowed_updates=self._allowed_updates, bootstrap_retries=-1
+                )
+                return
+            except BadRequest:
+                raise
+            except NetworkError as exc:
+                if time.monotonic() - started >= _RESTART_HEALTHY_SECONDS:
+                    delay = _RESTART_BASE_DELAY
+                logger.warning(
+                    "Telegram connection lost (%s); reconnecting in %.0fs", exc, delay
+                )
+                if self.show:
+                    print(
+                        f"[telegram] connection lost ({exc}); reconnecting in "
+                        f"{delay:.0f}s",
+                        flush=True,
+                    )
+            finally:
+                if not loop.is_closed():
+                    loop.close()
+            time.sleep(delay)
+            delay = min(delay * 2, _RESTART_MAX_DELAY)
 
 
 __all__ = ["TelegramInterface"]

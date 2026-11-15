@@ -113,6 +113,10 @@ talos telegram
 - Each Telegram user (by user ID) gets an isolated pithos context so conversation history is per-user.
 - Tool-call syntax is stripped from responses before delivery so users see clean prose.
 - Messages longer than 4 000 characters are automatically split to stay within Telegram's limit.
+- **Network resilience:** transient Telegram API failures (HTTP 502 "Bad Gateway", timeouts, dropped connections) are handled automatically:
+  - Startup (`getMe` / `deleteWebhook`) retries indefinitely instead of exiting.
+  - Long polling retries with backoff; if the polling session dies with a network error, the bot is rebuilt and reconnects with exponential backoff (2 s → 60 s cap). An invalid token aborts immediately.
+  - Outgoing replies, uploads, and tool-approval prompts are retried up to 5 times (honouring Telegram's flood-control `RetryAfter`), so a reply produced by a long agent turn isn't lost to a momentary outage. Permanent errors (`BadRequest`) are not retried.
 
 **Requirements:** `pip install -e ".[talos]"` (includes `python-telegram-bot`).
 
