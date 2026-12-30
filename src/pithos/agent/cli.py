@@ -3,47 +3,17 @@
 from pathlib import Path
 import argparse
 import sys
-from typing import List
+from typing import Callable, List, Optional
 
 from ..config_manager import ConfigManager
 from .agent import Agent
-from .ollama_agent import OllamaAgent
+from .factory import build_agent
 
-# Sequences that open a tool-call span in agent output.  Used to detect the
-# start of markup so it can be held back from the display buffer.
-_TOOL_OPEN_SEQS: List[str] = [
-    "[RUN]",
-    "<RUN>",
-    "[EXEC]",
-    "<EXEC>",
-    "RUN: ",
-    "EXEC: ",
-    "TOOL: ",
-    "run(",
-    "tool(",
-    "execute(",
-    "runcommand(",
-]
-
-
-def _safe_prefix_len(buf: str) -> int:
-    """Return the number of leading characters in *buf* that are safe to print.
-
-    Holds back any text from the earliest position where a tool-call opener
-    might be starting (including partial matches at the end of the buffer).
-    """
-    earliest = len(buf)
-    for seq in _TOOL_OPEN_SEQS:
-        idx = buf.find(seq)
-        if idx >= 0:
-            earliest = min(earliest, idx)
-            continue
-        # Partial prefix at end of buffer — hold it back until we know more.
-        for length in range(1, len(seq)):
-            if buf.endswith(seq[:length]):
-                earliest = min(earliest, len(buf) - length)
-                break
-    return earliest
+# Detection of in-progress tool-call markup in a streaming buffer is delegated
+# to the shared JSON tool-call parser so the CLI, the web UI, and the agent loop
+# all agree on the format.  ``_safe_prefix_len`` is kept as a thin alias because
+# other modules (e.g. the web chat service) import it from here.
+from ..tools import safe_prefix_len as _safe_prefix_len
 
 
 def _format_tool_block(command: str, result: str) -> str:
@@ -67,14 +37,28 @@ def _format_tool_block(command: str, result: str) -> str:
     return "\n" + top + "\n" + "\n".join(body_lines) + "\n" + bottom + "\n"
 
 
-def interactive_chat(agent: Agent, verbose: bool = False) -> None:
+def interactive_chat(
+    agent: Agent,
+    verbose: bool = False,
+    command_handler: Optional[Callable[[str], Optional[str]]] = None,
+) -> None:
     """Interactive streaming chat interface for an agent.
 
     Tokens are printed as they arrive so the user sees output immediately.
-    Tool executions are shown as formatted command blocks; the raw markup
-    tags (e.g. ``[RUN]...[/RUN]``) are suppressed from the display.
+    Tool executions are shown as formatted command blocks; the raw JSON
+    tool-call markup (fenced ``tool_call`` blocks) is suppressed from the
+    display.
     The agent's context is not affected — only the text shown to the user
     changes.
+
+    Args:
+        agent: The agent to chat with.
+        verbose: Enable verbose streaming output.
+        command_handler: Optional callback invoked with each raw user input
+            before it is sent to the agent.  When it returns a string, the
+            input is treated as an interface-level command: the returned text
+            is printed and the agent is *not* prompted.  When it returns
+            ``None`` the input is forwarded to the agent as a normal turn.
     """
     print("Starting interactive chat. Press Ctrl+C to end the chat.")
 
@@ -87,6 +71,15 @@ def interactive_chat(agent: Agent, verbose: bool = False) -> None:
             user_input = input("You: ")
             if not user_input.strip():
                 continue
+
+            # Interface-level commands (e.g. "system reset") are handled
+            # locally and never forwarded to the agent.
+            if command_handler is not None:
+                command_response = command_handler(user_input)
+                if command_response is not None:
+                    if command_response:
+                        print(command_response)
+                    continue
 
             # Per-turn mutable state shared between the loop and the callback.
             _state: dict = {"buf": "", "pending_cmds": []}
@@ -166,19 +159,19 @@ def main() -> None:
     if args.command == "chat":
         agent_path = Path(args.agent_config)
         if agent_path.exists():
-            agent = OllamaAgent.from_yaml(str(agent_path), config_manager)
+            agent = Agent.from_yaml(str(agent_path), config_manager)
             print(f"Using agent config: {args.agent_config}")
         elif args.agent_config in config_manager.get_registered_agent_names():
-            agent = OllamaAgent.from_config(args.agent_config, config_manager)
+            agent = Agent.from_config(args.agent_config, config_manager)
             print(f"Using registered agent: {args.agent_config}")
         else:
-            agent = OllamaAgent(default_model=args.agent_config)
+            agent = build_agent(model=args.agent_config)
             print(f"Using base model: {args.agent_config}")
 
         interactive_chat(agent, args.verbose)
 
     elif args.command == "register":
-        agent = OllamaAgent.from_yaml(args.agent_config, config_manager)
+        agent = Agent.from_yaml(args.agent_config, config_manager)
         agent.register(config_manager, args.name)
         print(f"Agent registered as '{agent.agent_name}'")
 

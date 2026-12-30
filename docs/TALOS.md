@@ -13,6 +13,7 @@ Configuration lives in `~/.talos/config.yaml`. On first run a guided setup wizar
   - [Shell](#shell)
   - [Voice](#voice)
   - [Telegram](#telegram)
+  - [System Commands](#system-commands)
 - [Configuration](#configuration)
   - [Agent Settings](#agent-settings)
   - [Tool Settings](#tool-settings)
@@ -35,7 +36,9 @@ talos shell
 ```
 
 The wizard asks for:
-- Ollama model name
+- Model provider (`ollama`, `llamacpp`, or `exl`)
+- Model name
+- llama.cpp server URL (only when the provider is `llamacpp`; answer `none` for in-process GGUF)
 - System prompt
 - Whether to enable tools and vector memory
 - Compute device (cpu / cuda)
@@ -110,8 +113,30 @@ talos telegram
 - Each Telegram user (by user ID) gets an isolated pithos context so conversation history is per-user.
 - Tool-call syntax is stripped from responses before delivery so users see clean prose.
 - Messages longer than 4 000 characters are automatically split to stay within Telegram's limit.
+- **Network resilience:** transient Telegram API failures (HTTP 502 "Bad Gateway", timeouts, dropped connections) are handled automatically:
+  - Startup (`getMe` / `deleteWebhook`) retries indefinitely instead of exiting.
+  - Long polling retries with backoff; if the polling session dies with a network error, the bot is rebuilt and reconnects with exponential backoff (2 s → 60 s cap). An invalid token aborts immediately.
+  - Outgoing replies, uploads, and tool-approval prompts are retried up to 5 times (honouring Telegram's flood-control `RetryAfter`), so a reply produced by a long agent turn isn't lost to a momentary outage. Permanent errors (`BadRequest`) are not retried.
 
 **Requirements:** `pip install -e ".[talos]"` (includes `python-telegram-bot`).
+
+### System Commands
+
+Every text-driven interface recognises a small set of **system commands** —
+inputs that are intercepted and handled locally instead of being sent to the
+agent for inference.
+
+| Command | Effect |
+| --- | --- |
+| `system reset` | Clears the active context's conversation history and starts a fresh session. The system prompt is preserved. |
+
+- The input must be **exactly** `system reset` (surrounding whitespace is
+  ignored); embedding it in a longer sentence does not trigger it.
+- In the shell and voice interfaces the reset applies to the active context
+  (`default` and `voice` respectively); in Telegram it applies only to the
+  sending user's own context.
+- A short confirmation (`[system] History cleared — new session started.`) is
+  shown/spoken instead of an agent reply.
 
 ---
 
@@ -125,7 +150,10 @@ Run `talos config` to re-run the wizard at any time without starting an interfac
 
 ```yaml
 agent:
-  model: glm-4.7-flash          # Ollama model name
+  model: glm-4.7-flash          # Model name (or GGUF path / exl2 dir for local backends)
+  provider: ollama              # "ollama" (default) | "llamacpp" | "exl"
+  base_url: null                # Server URL for HTTP providers, e.g. http://127.0.0.1:8080
+                                # for a llama.cpp server (null = in-process / not used)
   system_prompt: "You are Talos, a helpful AI assistant. Answer concisely in 20 words or less."
   temperature: 0.7
   tools:
@@ -229,7 +257,7 @@ pip install -e ".[talos]"
 ## CLI Reference
 
 ```
-talos [--config PATH] [--reconfigure] [--debug] <interface>
+talos [--config PATH] [--reconfigure] [--debug] [--trace-flowcharts] [--trace-flowcharts-path PATH] <interface>
 ```
 
 | Subcommand | Description |
@@ -247,6 +275,8 @@ talos [--config PATH] [--reconfigure] [--debug] <interface>
 | `--config PATH` | Override the default config path (`~/.talos/config.yaml`) |
 | `--reconfigure` | Force re-run of the setup wizard even if a config exists |
 | `--debug` | Enable DEBUG-level logging |
+| `--trace-flowcharts` | Stream every flowchart's per-node activity (timestamp, node, input/output) to a trace file. Applies to all flowcharts executed during the run — chain-of-thought inference flowcharts, the `flowchart` tool, and nested `ToolCallNode` executions. Defaults to `<config_dir>/traces/flowchart-trace-<timestamp>.log` |
+| `--trace-flowcharts-path PATH` | Override the trace file path used by `--trace-flowcharts` |
 
 **`mic-test` flags:**
 

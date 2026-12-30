@@ -4,7 +4,19 @@
 enabled: true
 
 # Maximum execution time for any tool (seconds)
-timeout: 30
+timeout: 150
+
+# Tools that run with NO execution timeout (may run arbitrarily long).
+# Overrides 'timeout' (CLI tools) and 'flowcharts.timeout' (flowcharts).
+# - CLI tools:  list the tool name, e.g. `python`.
+# - Flowcharts: `flowchart` disables the timeout for every flowchart;
+#               `flowchart:<name>` disables it for one flowchart only.
+# Use with care: a hung tool will block the calling agent indefinitely.
+# Example:
+#   no_timeout:
+#     - python
+#     - flowchart:multi_agent_research
+no_timeout: []
 
 # Maximum size of captured output (bytes)
 max_output_size: 10000
@@ -20,11 +32,79 @@ mode: strict
 
 # List of tools to include (used when mode is 'include')
 include:
-  # --- Python ---
   - python
+  # --- File & text utilities ---
+  - echo
+  - cat
+  - type
+  - more
+  - less
+  - head
+  - tail
+  - ls
+  - dir
+  - pwd
+  - cd
+  - grep
+  - find
+  - which
+  - where
+  - sort
+  - wc
+  - awk
+  - sed
+  - tr
+  - diff
+  - tree
+  - touch
+  - cp
+  - copy
+  - mv
+  - move
+  - mkdir
+  # --- Flowcharts (virtual tool) ---
+  - flowchart
+  # --- Web research (virtual tool) ---
+  - web-research
+  # --- News research (virtual tool) ---
+  - research-news
+  # --- Craft analysis (virtual tool) ---
+  - craft-notes
+  # --- Craft writing (virtual tool) ---
+  - craft-write
+  # --- Text-to-image (virtual tool) ---
+  - prompt2image
+
+# List of tools that require interactive user confirmation before execution.
+# In 'strict' and 'standard' modes the user must approve each call before it runs.
+# In 'permissive' mode these tools are auto-approved (no prompt shown).
+# If denied, the agent receives "Denied by user." as the tool result.
+# Example: uncomment the line below to require confirmation for shell access.
+# confirm:
+#   - bash
+#   - powershell
+confirm:
+  # --- Shell interpreters ---
+  - powershell
+  - pwsh
+  - cmd
+  - bash
+  - sh
+  - wsl
+
+# List of tools to exclude (used when mode is 'exclude' or 'all')
+# These are dangerous commands that should never be allowed
+exclude:
+ # --- Python ---
+  #- python
   - python3
   - pip
   - pip3
+  # --- Name collision with the prompt2image virtual tool ---
+  # Tesseract-OCR's training tools ship a real `prompt2image` binary (renders
+  # OCR training images using Pango/Fontconfig). Exclude it explicitly so it
+  # is never discovered as a CLI tool, even in 'standard'/'permissive' mode.
+  - prompt2image
   # --- Network ---
   - curl
   - wget
@@ -77,35 +157,7 @@ include:
   - hostname
   - date
   - uname
-  # --- Flowcharts (virtual tool) ---
-  - flowchart
-  # --- Web research (virtual tool) ---
-  - web-research
-  # --- News research (virtual tool) ---
-  - research-news
-  # --- Text-to-image (virtual tool) ---
-  - text2image
-
-# List of tools that require interactive user confirmation before execution.
-# In 'strict' and 'standard' modes the user must approve each call before it runs.
-# In 'permissive' mode these tools are auto-approved (no prompt shown).
-# If denied, the agent receives "Denied by user." as the tool result.
-# Example: uncomment the line below to require confirmation for shell access.
-# confirm:
-#   - bash
-#   - powershell
-confirm:
-  # --- Shell interpreters ---
-  - powershell
-  - pwsh
-  - cmd
-  - bash
-  - sh
-  - wsl
-
-# List of tools to exclude (used when mode is 'exclude' or 'all')
-# These are dangerous commands that should never be allowed
-exclude:
+  # --- ^^ taken from the default allowlist in pithos, but removed for safety. ---
   - rm
   - rmdir
   - del
@@ -133,7 +185,7 @@ exclude:
 flowcharts:
   enabled: true
   # Maximum execution time for flowchart tools (seconds)
-  timeout: 120
+  timeout: 600
   # Maximum steps per flowchart execution
   max_steps: 100
   # Per-flowchart enable/disable overrides.
@@ -160,12 +212,37 @@ web_research:
 news_research:
   enabled: true
 
+# Craft analysis virtual tool configuration
+# When enabled, the agent can invoke `craft-notes <file path or raw text>` to
+# analyze a story's creative-writing craft and produce prescriptive how-to
+# notes. Full settings live in craft_analysis_config.yaml.
+craft_analysis:
+  enabled: true
+
+# Craft writing virtual tool configuration
+# When enabled, the agent can invoke `craft-write <direction text>` to write a
+# short story guided by craft notes previously produced by craft-notes. Full
+# settings live in craft_writing_config.yaml.
+craft_writing:
+  enabled: true
+
+# Coding harness virtual tool configuration
+# When enabled, the agent (or a subagent) can invoke `code <task>` to run a
+# full agentic coding harness: a single coding agent that plans, edits files,
+# runs tests, and self-corrects in a workspace-jailed loop. Full settings live
+# in code_config.yaml.
+code:
+  enabled: true
+
 # Text-to-image virtual tool configuration
-# When enabled, the agent can invoke `text2image <prompt>` to render an image
-# with a local model. Full settings live in text2image_config.yaml.
+# When enabled, the agent can invoke `prompt2image <prompt>` to render an image
+# with a local model. Full settings live in prompt2image_config.yaml.
 # Disabled by default because the diffusers backend pulls in heavy deps
 # (torch); enable after configuring a backend.
-text2image:
+# Note: the agent-facing tool name is `prompt2image`, not `prompt2image` — the
+# latter collides with the real `prompt2image` binary from Tesseract's OCR
+# training tools, which some systems have on PATH (see `exclude` below).
+prompt2image:
   enabled: false
 
 # Manual tool descriptions (override auto-discovered descriptions)
@@ -235,7 +312,10 @@ descriptions:
   flowchart: "Run a registered pithos flowchart. Usage: flowchart <name> [input text]"
   web-research: "Subagent-driven web research over whitelisted domains. Usage: web-research <inquiry text>"
   research-news: "Collect and summarise recent news articles from whitelisted domains. Usage: research-news <inquiry text>"
-  text2image: "Generate an image from a text prompt with a local model. Usage: text2image <prompt text>"
+  craft-notes: "Analyze a story's creative-writing craft and produce prescriptive how-to notes. Usage: craft-notes <file path or raw text>"
+  craft-write: "Write a short story guided by previously analyzed craft notes. Usage: craft-write <direction text>"
+  code: "Subagent-driven coding harness: plans, edits files, runs tests, and self-corrects in a workspace-jailed loop. Usage: code [--root <path>] <task description>"
+  prompt2image: "Generate an image from a text prompt with a local model. Usage: prompt2image <prompt text>"
 
 # Command safety analysis configuration
 # Evaluates each command's arguments and flags before execution, independently

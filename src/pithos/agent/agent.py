@@ -35,6 +35,11 @@ class Agent(ABC):
     Subclasses must implement `send()` to provide the backend-specific LLM call.
     """
 
+    #: Canonical provider key this backend serves. Overridden by concrete
+    #: subclasses and used by the provider factory and ``to_dict`` so that a
+    #: configured model round-trips back to the same provider.
+    PROVIDER: str = "ollama"
+
     def __init__(
         self,
         default_model: str,
@@ -47,6 +52,12 @@ class Agent(ABC):
         self.default_system_prompt = system_prompt
         self.temperature = temperature if temperature is not None else 0.7
         self.max_tokens = -1
+        # Optional wall-clock cap (seconds) on a single generation. When set,
+        # ``stream()`` stops consuming the model stream once this many seconds
+        # have elapsed, committing whatever was produced so far. This bounds
+        # worst-case runtime so a runaway/looping model cannot hang forever
+        # (Ollama streaming has no timeout of its own). ``None`` = unbounded.
+        self.generation_timeout: Optional[float] = None
         self.contexts: dict[str, AgentContext] = {}
         self.current_context: Optional[str] = None
         # Tool calling support
@@ -55,6 +66,11 @@ class Agent(ABC):
         self.tool_executor: Optional[ToolExecutor] = None
         self.tool_auto_loop = False
         self.tool_max_iterations = 5
+        # Optional user-confirmation channel for tool calls. When set (e.g. by
+        # the Telegram/shell interface) it is consulted before running tools in
+        # the ``confirm`` group, and is inherited by subagent tools such as the
+        # coding harness. ``None`` falls back to an interactive CLI prompt.
+        self.tool_confirm_callback: Optional[Callable[[str], bool]] = None
         # Memory tool support
         self.memory_enabled = False
         self.memory_store: Optional[Any] = None  # MemoryStore instance
@@ -75,6 +91,10 @@ class Agent(ABC):
         self._running_inference: bool = False
         # Artifact paths collected from the most recent send() call.
         self._pending_image_paths: list[str] = []
+        self._pending_report_paths: list[str] = []
+        # Files surfaced as attachments only — their contents are NOT shown
+        # inline to the user (e.g. the coding harness trajectory/report).
+        self._pending_attachment_paths: list[str] = []
         # Create default context
         self.create_context("default", system_prompt)
 
@@ -82,7 +102,17 @@ class Agent(ABC):
     def from_dict(
         cls: Type[_AgentT], config: dict[str, Any], config_manager: ConfigManager
     ) -> _AgentT:
-        """Create agent from configuration dictionary."""
+        """Create agent from configuration dictionary.
+
+        When called on the abstract base class (``Agent.from_dict``) the
+        ``provider`` key selects the concrete backend via the provider
+        factory. Calling on a concrete subclass builds that subclass
+        directly (ignoring ``provider``) for backward compatibility.
+        """
+        if cls is Agent:
+            from .factory import build_agent_from_config
+
+            return build_agent_from_config(config, config_manager)  # type: ignore[return-value]
         model = config.get("model")
         if not model:
             raise ValueError("Agent config must specify 'model'")
@@ -92,6 +122,20 @@ class Agent(ABC):
             config.get("system_prompt", ""),
             config.get("temperature"),
         )
+        agent._apply_config_from_dict(config, config_manager)
+        return agent
+
+    def _apply_config_from_dict(
+        self, config: dict[str, Any], config_manager: ConfigManager
+    ) -> None:
+        """Apply the backend-agnostic portions of a config dict to ``self``.
+
+        Covers contexts, compaction, recall and the inference flowchart.
+        Split out from :meth:`from_dict` so subclasses that need custom
+        construction (e.g. passing ``backend_options`` / ``base_url``) can
+        reuse the shared configuration logic without duplicating it.
+        """
+        agent = self
 
         # Load contexts
         contexts = config.get("contexts", {})
@@ -136,8 +180,6 @@ class Agent(ABC):
         if inference_cfg is not None:
             agent.set_inference_flowchart(inference_cfg, config_manager)
 
-        return agent
-
     @classmethod
     def from_yaml(
         cls: Type[_AgentT], config_file: str, config_manager: ConfigManager
@@ -151,9 +193,17 @@ class Agent(ABC):
     def from_config(
         cls: Type[_AgentT], name: str, config_manager: ConfigManager
     ) -> _AgentT:
-        """Load agent from registered configuration."""
+        """Load agent from registered configuration.
+
+        On the base class the registered config's ``provider`` key selects
+        the backend; on a concrete subclass that subclass is used.
+        """
         config = config_manager.get_config(name, "agents")
         if not config:
+            if cls is Agent:
+                from .factory import build_agent
+
+                return build_agent(model=name)  # type: ignore[return-value]
             return cls(default_model=name)
         return cls.from_dict(config, config_manager)
 
@@ -162,6 +212,7 @@ class Agent(ABC):
         d: dict[str, Any] = {
             "name": self.agent_name,
             "model": self.default_model,
+            "provider": type(self).PROVIDER,
             "system_prompt": self.default_system_prompt,
             "temperature": self.temperature,
             "max_tokens": self.max_tokens,
@@ -516,6 +567,41 @@ class Agent(ABC):
         """
         return RuntimeError(f"Backend communication failed: {exc}")
 
+    def _raw_complete(
+        self,
+        prompt: str,
+        model: Optional[str] = None,
+        options: Optional[dict[str, Any]] = None,
+    ) -> str:
+        """Run a single non-streaming backend completion for internal use.
+
+        Collects every token from :meth:`_raw_stream` and returns the
+        concatenated text.  Auxiliary LLM calls (context compaction, recall
+        query generation) MUST route through this helper rather than calling a
+        provider SDK directly, so they work regardless of whether the agent is
+        backed by Ollama, llama.cpp or ExLlama.  Calling a specific provider
+        would otherwise fail (e.g. Ollama ``404 model not found``) whenever the
+        agent's model is only served by a different backend.
+
+        Args:
+            prompt: User prompt to send as a single-message chat.
+            model: Model identifier; falls back to :attr:`default_model`.
+            options: Backend options (e.g. ``temperature``, ``num_predict``).
+
+        Returns:
+            The concatenated response text (may be empty).
+        """
+        model_to_use = model or self.default_model
+        messages = [{"role": "user", "content": prompt}]
+        parts: list[str] = [
+            token
+            for token, _chunk in self._raw_stream(
+                messages, model_to_use, dict(options or {})
+            )
+            if token
+        ]
+        return "".join(parts)
+
     # ------------------------------------------------------------------
     # Public streaming + send (backend-agnostic orchestration)
     # ------------------------------------------------------------------
@@ -632,6 +718,22 @@ class Agent(ABC):
                             pass
                 yield token
 
+                # Wall-clock generation cap: stop consuming a runaway/looping
+                # stream so a single call cannot hang indefinitely. Whatever was
+                # produced so far falls through and is committed as the response.
+                if (
+                    self.generation_timeout is not None
+                    and (_time.monotonic() - _t0) > self.generation_timeout
+                ):
+                    logger.warning(
+                        "generation_timeout (%.1fs) exceeded for model '%s'; "
+                        "stopping stream after %d chars.",
+                        self.generation_timeout,
+                        model_to_use,
+                        len(accumulated),
+                    )
+                    break
+
                 # Mid-stream tool detection: only execute newly-seen complete calls.
                 if self.tools_enabled and self.tool_registry and self.tool_executor:
                     all_calls = self._extract_tool_calls(accumulated)
@@ -653,6 +755,12 @@ class Agent(ABC):
                         for _r in raw_results:
                             if _r.image_paths:
                                 self._pending_image_paths.extend(_r.image_paths)
+                            if _r.report_paths:
+                                self._pending_report_paths.extend(_r.report_paths)
+                            if _r.attachment_paths:
+                                self._pending_attachment_paths.extend(
+                                    _r.attachment_paths
+                                )
                         result_msg = (
                             "\n\n".join(
                                 self._format_tool_result(r) for r in raw_results
@@ -823,6 +931,36 @@ class Agent(ABC):
         """Return image paths collected from the most recent :meth:`send` call."""
         return list(self._pending_image_paths)
 
+    @property
+    def last_report_paths(self) -> list[str]:
+        """Return report file paths collected from the most recent :meth:`send` call."""
+        return list(self._pending_report_paths)
+
+    @property
+    def last_attachment_paths(self) -> list[str]:
+        """Return attachment-only file paths from the most recent :meth:`send` call.
+
+        Unlike :attr:`last_report_paths`, these files should be surfaced to the
+        user as attachments *without* inlining their contents (e.g. the coding
+        harness trajectory/report).
+        """
+        return list(self._pending_attachment_paths)
+
+    def set_tool_confirm_callback(
+        self, callback: Optional[Callable[[str], bool]]
+    ) -> None:
+        """Set the user-confirmation channel used for tool calls.
+
+        The callback receives the exact command string and returns ``True`` to
+        allow the call. It is used both by this agent's :class:`ToolExecutor`
+        (for ``confirm``-group tools) and inherited by subagent tools such as
+        the coding harness. Pass ``None`` to restore the interactive CLI
+        fallback.
+        """
+        self.tool_confirm_callback = callback
+        if self.tool_executor is not None:
+            self.tool_executor.confirm_callback = callback
+
     def send(
         self,
         content: str,
@@ -849,23 +987,41 @@ class Agent(ABC):
             The agent's complete response.
         """
         self._pending_image_paths = []
+        self._pending_report_paths = []
+        self._pending_attachment_paths = []
         return "".join(self.stream(content, context_name, workspace, verbose, model))
 
     def _extract_tool_calls(self, content: str) -> list:
-        """Extract tool calls from agent response using multiple formats.
+        """Extract executable tool calls from an agent response.
+
+        Memory calls (``{"name": "memory", ...}``) are deliberately excluded
+        here: they are not run through the generic command executor but by the
+        memory subsystem's post-stream pass (:meth:`MemoryToolProvider
+        .extract_and_execute`).  This keeps every subsystem on the one shared
+        JSON tool-call format while preserving single-path memory execution.
 
         Args:
             content: Agent response text.
 
         Returns:
-            List of ToolCallRequest objects.
+            List of ToolCallRequest objects (memory calls removed).
         """
         from ..tools import ToolCallExtractor
 
         if not hasattr(self, "_tool_extractor"):
             self._tool_extractor = ToolCallExtractor()
 
-        return self._tool_extractor.extract(content)
+        return [
+            req
+            for req in self._tool_extractor.extract(content)
+            if not self._is_memory_call(req)
+        ]
+
+    @staticmethod
+    def _is_memory_call(req) -> bool:
+        """True when a parsed tool call targets the memory subsystem."""
+        name = (getattr(req, "name", "") or "").split(":", 1)[0].strip().lower()
+        return name in {"memory", "remember", "recall"}
 
     def _run_tool_requests(self, requests: list) -> list:
         """Execute tool requests, record metrics, and return raw ToolResult list.
@@ -996,7 +1152,7 @@ class Agent(ABC):
         _tmp = ToolRegistry(config_manager, providers=[])
         tool_config = _tmp.config
 
-        timeout = tool_config.get("timeout", 30)
+        timeout = tool_config.get("timeout", 120)
         max_output_size = tool_config.get("max_output_size", 10000)
 
         # Always register a CLI provider.
@@ -1016,6 +1172,7 @@ class Agent(ABC):
                 FlowchartToolExecutor(
                     config_manager=config_manager,
                     max_steps=fc_config.get("max_steps", 100),
+                    timeout=fc_config.get("timeout", 300),
                 )
             )
 
@@ -1051,6 +1208,54 @@ class Agent(ABC):
             except Exception:
                 pass  # optional feature — silently skip if deps are missing
 
+        # Optionally add a craft-analysis provider.
+        craft_config = tool_config.get("craft_analysis", {})
+        if craft_config.get("enabled", False):
+            try:
+                from ..tools.craft_analyzer import (
+                    CRAFT_ANALYSIS_AVAILABLE,
+                    CraftAnalyzerToolExecutor,
+                )
+
+                if CRAFT_ANALYSIS_AVAILABLE:
+                    providers.append(
+                        CraftAnalyzerToolExecutor(config_manager=config_manager)
+                    )
+            except Exception:
+                pass  # optional feature — silently skip if deps are missing
+
+        # Optionally add a craft-writing provider.
+        craft_write_config = tool_config.get("craft_writing", {})
+        if craft_write_config.get("enabled", False):
+            try:
+                from ..tools.craft_writer import (
+                    CRAFT_WRITING_AVAILABLE,
+                    CraftWriterToolExecutor,
+                )
+
+                if CRAFT_WRITING_AVAILABLE:
+                    providers.append(
+                        CraftWriterToolExecutor(config_manager=config_manager)
+                    )
+            except Exception:
+                pass  # optional feature — silently skip if deps are missing
+
+        # Optionally add a coding-harness provider.
+        code_config = tool_config.get("code", {})
+        if code_config.get("enabled", False):
+            try:
+                from ..tools.coder import (
+                    CODING_HARNESS_AVAILABLE,
+                    CoderToolExecutor,
+                )
+
+                if CODING_HARNESS_AVAILABLE:
+                    providers.append(
+                        CoderToolExecutor(config_manager=config_manager)
+                    )
+            except Exception:
+                pass  # optional feature — silently skip if deps are missing
+
         # Optionally add a prompt2image provider.
         t2i_config = tool_config.get("prompt2image", {})
         if t2i_config.get("enabled", False):
@@ -1068,7 +1273,7 @@ class Agent(ABC):
                 pass  # optional feature — silently skip if deps are missing
 
         self.tool_registry = ToolRegistry(config_manager, providers=providers)
-        self.tool_executor = ToolExecutor()
+        self.tool_executor = ToolExecutor(confirm_callback=self.tool_confirm_callback)
         self.tools_enabled = True
         self.tool_auto_loop = auto_loop
         self.tool_max_iterations = max_iterations
@@ -1111,7 +1316,7 @@ class Agent(ABC):
         tool_list = self.tool_registry.get_tool_list_text()
         format_examples = self._tool_extractor.get_usage_examples()
 
-        return f"""You have access to command-line tools invoked with the bracket format.
+        return f"""You have access to command-line tools invoked with JSON tool calls.
 
 {format_examples}
 

@@ -48,6 +48,64 @@ system_prompt: "You are a helpful assistant."
 temperature: 0.7  # Optional: Controls randomness (0.0-1.0). Default is 0.7.
 ```
 
+### Model Provider
+
+TheTeam ships three model-provider backends. Every place a model can be
+configured also accepts a `provider` key selecting which backend serves it.
+When `provider` is omitted it defaults to `ollama`, preserving existing
+behaviour.
+
+| `provider` value | Backend | Agent class |
+|---|---|---|
+| `ollama` *(default)* | [Ollama](https://ollama.com) | `OllamaAgent` |
+| `llamacpp` (aliases: `llama.cpp`, `llama_cpp`) | llama.cpp (server or in-process GGUF) | `LlamacppAgent` |
+| `exl` (aliases: `exl2`, `exllama`, `exllamav2`) | ExLlamaV2 quantized GPU inference | `EXLAgent` |
+
+```yaml
+# Ollama (default — provider may be omitted)
+model: glm-4.7-flash:latest
+provider: ollama
+system_prompt: "You are a helpful assistant."
+```
+
+```yaml
+# llama.cpp server backend
+model: qwen3
+provider: llamacpp
+base_url: "http://127.0.0.1:8080"
+backend_options:
+  top_p: 0.95
+```
+
+```yaml
+# ExLlamaV2 backend (path to an exl2 model directory)
+model: /models/Llama-3.2-8B-exl2-6bpw
+provider: exl
+backend_options:
+  max_seq_len: 16384
+  cache_bits: 8
+```
+
+The provider is honoured anywhere an agent is built from configuration —
+registered agent configs, the web chat/agent services, `AgentTeam`
+coordinators/workers, the research/craft/coder tool subagents (via their
+`subagent_provider` / `editor_provider` / `term_provider` config keys), and
+the Talos agent config. Programmatically, build an agent for any provider
+with the factory:
+
+```python
+from pithos.agent import build_agent, build_agent_from_config
+
+agent = build_agent("qwen3", provider="llamacpp", base_url="http://127.0.0.1:8080")
+# or from a config dict (dispatches on its ``provider`` key):
+agent = build_agent_from_config(config_dict, config_manager)
+```
+
+The llama.cpp and ExLlamaV2 backends depend on optional packages; see the
+[Model Parameters](#model-parameters) section below for backend-specific
+options. Selecting a provider whose package is not installed raises an
+`ImportError` with installation guidance.
+
 ### Agent with Flowchart
 
 An agent can have an optional **inference flowchart** (chain-of-thought) that runs at each step of agent inference instead of a single LLM round-trip. This is useful for structured reasoning patterns like reflection, iterative refinement, or multi-step analysis.
@@ -138,6 +196,49 @@ contexts:
 ```
 
 ### Model Parameters
+
+#### llama.cpp server backend
+
+`LlamacppAgent` can stream from a running llama.cpp server (`llama-server`)
+over its OpenAI-compatible API — no extra Python packages required. Add a
+`base_url` (and optional `backend_options`) to the agent config:
+
+```yaml
+model: qwen3                      # informational; the server serves its loaded model
+base_url: "http://127.0.0.1:8080" # a running llama.cpp server (server_url also accepted)
+system_prompt: "You are a helpful assistant."
+temperature: 0.7
+backend_options:
+  # Forwarded to the server request body:
+  top_p: 0.95
+  # Reasoning models (Qwen3, etc.): chain-of-thought is hidden by default.
+  # Surface it wrapped in <think>…</think>:
+  include_reasoning: false
+  # Or disable thinking entirely so the whole budget goes to the answer:
+  chat_template_kwargs:
+    enable_thinking: false
+  # Optional transport settings:
+  # api_key: "sk-..."    # -> Authorization: Bearer header
+  # timeout: 600          # per-request socket timeout (seconds)
+```
+
+Load it with `LlamacppAgent.from_dict(...)` / `.from_config(...)`:
+
+```python
+from pithos.agent.llamacpp_agent import LlamacppAgent
+
+agent = LlamacppAgent.from_config("my-agent", config_manager)
+```
+
+Notes:
+
+- The endpoint is normalised automatically — `base_url` may be
+  `http://host:8080`, `.../v1`, or a full `.../v1/chat/completions`.
+- Omitting `base_url` selects **in-process** GGUF mode instead, which
+  requires `pip install theteam[llamacpp]` and a `.gguf` path in `model`.
+- Because Qwen3-style thinking consumes the generation budget, give
+  reasoning models a generous (or unlimited) `max_tokens`, or disable
+  thinking as shown above.
 
 #### Temperature Parameter
 
@@ -426,6 +527,10 @@ exclude:
 # Execution limits
 timeout: 30  # seconds
 max_output_size: 10240  # bytes
+
+# Tools exempt from the timeout (run arbitrarily long).
+# Accepts CLI tool names, `flowchart` (all flowcharts) or `flowchart:<name>`.
+no_timeout: []
 ```
 
 ### Tool Discovery
@@ -461,7 +566,10 @@ agent.enable_tools(config_manager)
 
 # Agent will now auto-execute tool calls
 response = agent.send("What version of Python is installed?")
-# Agent responds: [RUN]python --version[/RUN]
+# Agent responds with a JSON tool call:
+#   ```tool_call
+#   {"name": "run", "arguments": {"command": "python --version"}}
+#   ```
 # Tool executes automatically
 # Agent sees result: Python 3.11.0
 # Agent responds: "You have Python 3.11.0 installed."

@@ -68,10 +68,22 @@ TheTeam is a local-first LLM agent coordination and development suite. It includ
 6. **Install optional LLM backends (optional):**
 
    The default install talks to a running [Ollama](https://ollama.ai) server.
+   You can also stream from a running [llama.cpp](https://github.com/ggml-org/llama.cpp)
+   server (`llama-server`) with **no extra packages** — just point
+   `LlamacppAgent` at its `base_url`:
+
+   ```python
+   from pithos.agent.llamacpp_agent import LlamacppAgent
+
+   agent = LlamacppAgent(default_model="qwen3", base_url="http://127.0.0.1:8080")
+   for tok in agent.stream("Hello"):
+       print(tok, end="")
+   ```
+
    Two additional in-process backends are available behind extras:
 
    ```bash
-   pip install -e ".[llamacpp]"    # GGUF inference via llama-cpp-python
+   pip install -e ".[llamacpp]"    # In-process GGUF inference via llama-cpp-python
    pip install -e ".[exllamav2]"   # Quantized GPU inference via ExLlamaV2
    ```
 
@@ -79,12 +91,15 @@ TheTeam is a local-first LLM agent coordination and development suite. It includ
 
    ```python
    from pithos.agent import OllamaAgent                       # default
-   from pithos.agent.llamacpp_agent import LlamacppAgent       # extras: [llamacpp]
+   from pithos.agent.llamacpp_agent import LlamacppAgent       # server mode, or extras: [llamacpp]
    from pithos.agent.exl_agent import EXLAgent                 # extras: [exllamav2]
    ```
 
-   Constructing one of the optional agents without its backend installed
-   raises `ImportError` with installation guidance.
+   `LlamacppAgent` in server mode needs no extra packages. In-process
+   mode (and `EXLAgent`) raise `ImportError` with installation guidance
+   when their backend package is missing. See
+   [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#llamacppagent-server-mode)
+   for server-mode options (reasoning models, sampling params, API keys).
 
 ### From PyPI (Coming Soon)
 
@@ -137,6 +152,9 @@ pithos-agent chat glm-4.7-flash:latest --flowchart simple_reflect
 - **Tool Calling**: Enable agents to execute CLI commands dynamically
 - **Web Research Tool**: Subagent-driven web crawler (`web-research`) restricted to a configurable domain whitelist, with deduplicated excerpt storage and a cited summary report
 - **News Research Tool**: Recent-news collector (`research-news`) that derives search terms with a small model, scrapes recent (configurable age) articles from whitelisted domains/RSS feeds into the knowledge base, and summarises + relevance-judges each article via a subagent
+- **Craft Analysis Tool**: Creative-writing craft analyzer (`craft-notes`) that ingests a story (text, file, or directory of files) and produces prescriptive how-to notes across characterization, scene construction, themes, prose style, dialogue, and plot structure, persisted to the knowledge base
+- **Craft Writing Tool**: Subagent-driven story writer (`craft-write`) that retrieves craft notes from the knowledge base and drives a 3-stage outline → per-section draft → revision pipeline to write a short story from freeform direction
+- **Coding Harness Tool**: Subagent-driven coding harness (`code`) — a single coding agent that plans, edits files, runs tests, and self-corrects in a tight query → act → observe loop, confined to a workspace root (reuses the CLI safety checks and root-jailed file-edit/git actions). See [docs/CODING_HARNESS.md](docs/CODING_HARNESS.md)
 - **Text-to-Image Tool**: Generate images from text prompts with a local model (`prompt2image`). Pluggable backends: Automatic1111/Forge HTTP API, ComfyUI node-graph API, or in-process Hugging Face `diffusers`
 - **Conditions**: Define conditional logic for flowchart branching
 - **Configuration**: YAML-based configuration for agents, flowcharts, and conditions
@@ -211,10 +229,10 @@ agent.enable_memory(config_manager)
 
 # Agent can now use memory operations
 agent.send("Remember that Python was created by Guido van Rossum")
-# Agent: storemem(facts, "Python was created by Guido van Rossum")
+# Agent: {"name": "memory", "arguments": {"operation": "store", "category": "facts", "content": "Python was created by Guido van Rossum"}}
 
 agent.send("Who created Python?")
-# Agent: retrievemem(facts, "Python creator")
+# Agent: {"name": "memory", "arguments": {"operation": "retrieve", "category": "facts", "query": "Python creator"}}
 # System provides stored knowledge
 # Agent responds with the answer
 ```
@@ -264,9 +282,9 @@ pithos-memory export facts backup.json
 pithos-memory import backup.json
 ```
 
-**Memory Operations:**
-- `storemem(category, "content")` - Store knowledge in a category
-- `retrievemem(category, "query")` - Search for relevant knowledge
+**Memory Operations** (unified JSON tool-call format):
+- `{"name": "memory", "arguments": {"operation": "store", "category": "...", "content": "..."}}` - Store knowledge
+- `{"name": "memory", "arguments": {"operation": "retrieve", "category": "...", "query": "..."}}` - Search for relevant knowledge
 
 **Use Cases:**
 - Build domain knowledge bases
@@ -511,7 +529,8 @@ agent.enable_tools(config_manager)
 
 # Agent can now use tools in responses
 response = agent.send("What version of Python is installed?")
-# Agent will respond with: [RUN]python --version[/RUN]
+# Agent responds with a JSON tool call:
+#   {"name": "run", "arguments": {"command": "python --version"}}
 # Tool executes automatically and result is added to conversation
 ```
 
@@ -576,7 +595,7 @@ nodes:
 
 **Security:**
 - Only whitelisted tools can be executed
-- Configurable timeouts prevent hanging
+- Configurable timeouts prevent hanging (individual tools can opt out via `no_timeout` in `tool_config.yaml`)
 - Output size limits prevent memory exhaustion
 - Command injection protection via subprocess
 
@@ -739,6 +758,81 @@ base, and a subagent summarises and relevance-judges each one. Relevant
 articles are collected into a Markdown document under `data/research/news/`.
 See [docs/NEWS_RESEARCH.md](docs/NEWS_RESEARCH.md) for architecture,
 configuration, and the in-flowchart `researchnews` node.
+
+### pithos-craft-notes
+
+Creative-writing craft analysis CLI. No optional dependencies required.
+
+```bash
+# Analyze a single story file
+pithos-craft-notes story.txt
+
+# Analyze a directory of story files, limited to specific dimensions
+pithos-craft-notes --roots ./data/research/stories --dimension dialogue
+
+# Analyze raw text directly
+pithos-craft-notes --text "Once upon a time, a knight faced a dragon."
+
+# Machine-readable JSON output (notes by dimension + stats)
+pithos-craft-notes story.txt --json
+```
+
+A subagent analyzes the story across six craft dimensions (characterization,
+scene construction, themes, prose style and voice, dialogue, plot structure
+and pacing) and produces prescriptive how-to notes grounded in short evidence
+quotes, persisted to the knowledge base and collected into a Markdown document
+under `data/research/craft/`. See [docs/CRAFT_ANALYSIS.md](docs/CRAFT_ANALYSIS.md)
+for architecture, configuration, and the in-flowchart `craftnotes` node.
+
+### pithos-craft-write
+
+Subagent-driven story-writing CLI. No optional dependencies required.
+
+```bash
+# Write a story from a direction
+pithos-craft-write "a heist gone wrong, melancholy tone"
+
+# Guide genre/tone and give an explicit title
+pithos-craft-write --title "The Last Job" --genre thriller --tone tense "a heist gone wrong"
+
+# Restrict retrieved notes to one previously analyzed story
+pithos-craft-write --source-title "Some Analyzed Story" --json "a quiet reunion"
+
+# Skip the revision pass and target a shorter story
+pithos-craft-write --no-revise --words 800 "a quiet reunion"
+```
+
+A subagent retrieves craft notes previously produced by `pithos-craft-notes`
+from the knowledge base and drives a 3-stage pipeline (outline → per-section
+draft → optional revision) to write a short story guided by them. The
+finished story is persisted to the knowledge base and collected into a
+Markdown document under `data/research/stories/`. See
+[docs/CRAFT_WRITING.md](docs/CRAFT_WRITING.md) for architecture,
+configuration, and the in-flowchart `craftwrite` node.
+
+### pithos-code
+
+Run a coding task through the agentic harness: a single coding agent that
+plans, edits files, runs tests, and self-corrects in a workspace-jailed loop.
+No optional dependencies required.
+
+```bash
+# Run a task in the current directory
+pithos-code "fix the failing test in tests/test_foo.py"
+
+# Confine the agent to a specific workspace root
+pithos-code --root ./myrepo "add a --verbose flag to the CLI"
+
+# Cap the number of agent steps and emit JSON
+pithos-code --json --steps 20 "refactor utils.py into smaller modules"
+```
+
+The agent emits `run` / `edit` / `submit` JSON tool calls each step; the harness
+executes them against a workspace-jailed tool registry (CLI safety checks +
+root-confined file-edit/git actions) and feeds truncated observations back
+until the agent submits or a limit is reached. A run trajectory is written to
+`data/coding/`. See [docs/CODING_HARNESS.md](docs/CODING_HARNESS.md) for
+architecture, configuration, and safety details.
 
 ### pithos-prompt2image
 
@@ -934,6 +1028,9 @@ talos config
 
 # Test microphone input
 talos mic-test
+
+# Stream every flowchart's node activity to a trace file
+talos --trace-flowcharts shell
 ```
 
 Requires `pip install -e ".[talos]"` for the voice and Telegram interfaces.

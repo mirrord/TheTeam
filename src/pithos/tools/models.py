@@ -38,8 +38,10 @@ class ToolCallRequest:
     """Represents a parsed tool call request from agent output."""
 
     command: str  # The full command to execute
-    format: str  # Which format was matched: 'cli', 'function', 'bracket', 'legacy'
+    format: str  # Which format was matched (e.g. 'tool_call')
     raw_text: str  # Original matched text
+    name: str = ""  # The tool name from the JSON call (e.g. 'run', 'memory')
+    arguments: dict = field(default_factory=dict)  # Structured call arguments
 
 
 @dataclass
@@ -55,3 +57,7 @@ class ToolResult:
     error_hint: Optional[str] = None  # Specific error guidance for agents
     safety_verdict: Optional["SafetyVerdict"] = None  # Set when safety checker ran
     image_paths: list = field(default_factory=list)  # Paths to generated image files
+    report_paths: list = field(default_factory=list)  # Report files whose contents should be shown inline
+    attachment_paths: list = field(
+        default_factory=list
+    )  # Files to surface as attachments only (contents NOT shown inline)

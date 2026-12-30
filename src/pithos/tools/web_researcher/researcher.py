@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import re
 import time
 from datetime import datetime
 from typing import Any, Optional
@@ -19,6 +21,22 @@ from .store import ExcerptStore
 from .summarizer import synthesize
 
 logger = logging.getLogger(__name__)
+
+
+def _slugify(text: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "_", (text or "").lower()).strip("_")[:40]
+    return slug or "inquiry"
+
+
+def _write_document(report: ResearchReport, output_dir: str) -> str:
+    """Write the report markdown to ``output_dir`` and return the file path."""
+    os.makedirs(output_dir, exist_ok=True)
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    filename = f"web_{_slugify(report.inquiry)}_{ts}.md"
+    path = os.path.join(output_dir, filename)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(report.to_markdown())
+    return path
 
 
 class WebResearcher:
@@ -200,7 +218,7 @@ class WebResearcher:
             "notes": loop.notes,
         }
         stats.update(editor_stats)
-        return ResearchReport(
+        report = ResearchReport(
             inquiry=request.inquiry,
             summary=summary,
             excerpts=excerpts,
@@ -211,6 +229,14 @@ class WebResearcher:
             source_statuses=source_statuses,
             original_summary=original_summary,
         )
+        if cfg.write_document:
+            try:
+                report.document_path = _write_document(report, cfg.output_dir)
+                report.stats["document_path"] = report.document_path
+            except Exception as exc:
+                logger.warning("failed to write web research document: %s", exc)
+                report.errors.append(f"failed to write document: {exc}")
+        return report
 
     # ------------------------------------------------------------------
     # Internals
@@ -228,7 +254,7 @@ class WebResearcher:
         if self._agent_factory is not None:
             return self._agent_factory()
 
-        from ...agent import OllamaAgent
+        from ...agent import build_agent, build_agent_from_config
 
         cfg = self.config
         agent_cfg = None
@@ -240,23 +266,28 @@ class WebResearcher:
             logger.debug("failed to load subagent config: %s", exc)
 
         if agent_cfg:
-            agent = OllamaAgent.from_dict(agent_cfg, self.config_manager)
+            agent = build_agent_from_config(agent_cfg, self.config_manager)
         else:
             model = cfg.subagent_model or "llama3.2"
-            agent = OllamaAgent(
-                default_model=model,
+            agent = build_agent(
+                model=model,
+                provider=cfg.subagent_provider,
                 agent_name="web_researcher",
                 system_prompt="",
             )
 
         if cfg.subagent_model:
             agent.default_model = cfg.subagent_model
+        # Bound each generation by wall-clock time so a runaway/looping model
+        # cannot hang the tool indefinitely (Ollama streaming has no timeout).
+        if cfg.subagent_timeout and cfg.subagent_timeout > 0:
+            agent.generation_timeout = cfg.subagent_timeout
         return agent
 
     def _build_editor_agent(self) -> Any:
         """Build the editor subagent for citation verification + rewrite.
 
-        Falls back to a minimal :class:`OllamaAgent` if no
+        Falls back to a minimal agent (for the configured provider) if no
         ``editor_config_name`` agent config is registered. The system
         prompt is set per call by the editor module.
         """
@@ -265,7 +296,7 @@ class WebResearcher:
         if self._agent_factory is not None:
             return self._agent_factory()
 
-        from ...agent import OllamaAgent
+        from ...agent import build_agent, build_agent_from_config
 
         cfg = self.config
         agent_cfg = None
@@ -275,17 +306,22 @@ class WebResearcher:
             logger.debug("failed to load editor agent config: %s", exc)
 
         if agent_cfg:
-            agent = OllamaAgent.from_dict(agent_cfg, self.config_manager)
+            agent = build_agent_from_config(agent_cfg, self.config_manager)
         else:
             model = cfg.editor_model or cfg.subagent_model or "llama3.2"
-            agent = OllamaAgent(
-                default_model=model,
+            agent = build_agent(
+                model=model,
+                provider=cfg.editor_provider or cfg.subagent_provider,
                 agent_name="editor",
                 system_prompt="",
             )
 
         if cfg.editor_model:
             agent.default_model = cfg.editor_model
+        # Bound each generation by wall-clock time so a runaway/looping model
+        # cannot hang the tool indefinitely (Ollama streaming has no timeout).
+        if cfg.subagent_timeout and cfg.subagent_timeout > 0:
+            agent.generation_timeout = cfg.subagent_timeout
         return agent
 
 
@@ -393,4 +429,5 @@ class WebResearcherToolExecutor(ToolProvider):
             exit_code=0,
             execution_time=time.time() - start,
             command=command,
+            report_paths=[report.document_path] if report.document_path else [],
         )
