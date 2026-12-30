@@ -982,9 +982,9 @@ pithos-flowcharts notes auth_v1 "Added OAuth2 support on 2024-03-26"
 
 ### pithos-eval
 
-Evaluate pithos agents, teams, and flowcharts with the unified
-evaluation suite — multi-round, resumable, with trajectory analyzers
-and the C.L.A.S.S. report.
+Evaluate agents, teams and flowcharts on built-in, local or downloaded
+datasets. Runs isolate conversations by default and produce per-dataset
+JSON and CSV results as well as an overall C.L.A.S.S. report.
 
 ```bash
 # Show available task suites
@@ -993,12 +993,24 @@ pithos-eval list-suites
 # List YAML configs under configs/eval/
 pithos-eval list-configs
 
-# Run an evaluation
+# Run three built-in cases on Qwen3.8-27B served by llama.cpp on port 8080
 pithos-eval run --config configs/eval/example.yaml
 
-# Re-aggregate an existing run
-pithos-eval report --run-dir ./results/2026-05-23-example
+# Check instruction following, simulated tool choices, and multi-turn recall
+pithos-eval run --model Qwen3.8-27B-UD-Q3_K_XL --base-url http://127.0.0.1:8080 --suite capabilities --offline
+
+# Optional: download and standardize public test splits once
+python -m pip install -e ".[eval]"
+pithos-eval datasets install mmlu arc-challenge gsm8k
+pithos-eval run --model Qwen3.8-27B-UD-Q3_K_XL --provider llamacpp --base-url http://127.0.0.1:8080 --suite reasoning --sample-size 5 --seed 42 --offline
+
+# Regenerate reports from the run directory printed by the CLI
+pithos-eval report --run-dir "<run-directory>"
 ```
+
+In the WebGUI, use **Development → Benchmarks → New Benchmark → Quick Run**
+to choose a model, install and preview datasets, run seeded samples and
+export per-dataset results. See the [evaluation guide](docs/EVALUATION.md#webgui).
 
 Built-in datasets ship under `src/pithos/eval/datasets/builtins/`:
 `linguistic_basic` (multi-choice), `tool_use_basic`,

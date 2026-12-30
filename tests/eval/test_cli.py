@@ -37,6 +37,144 @@ def test_cli_list_configs_empty(tmp_path, capsys):
     assert "No eval configs" in out
 
 
+def test_price_table_is_not_a_run(tmp_path, capsys):
+    price = tmp_path / "model_prices.yaml"
+    price.write_text("local: {prompt_per_1k: 0}\n")
+    assert main(["list-configs", "--dir", str(tmp_path)]) == 0
+    assert "model_prices" not in capsys.readouterr().out
+    assert main(["run", "--config", str(price), "--dry-run"]) != 0
+    assert "subject" in capsys.readouterr().err
+
+
+def test_suite_cli_fresh_resume_and_model_change(tmp_path, monkeypatch, capsys):
+    from pithos.eval import SubjectRun
+
+    calls = []
+
+    def fake(self, case, ctx):
+        calls.append(case.case_id)
+        return SubjectRun(self.name, case.case_id, case.expected)
+
+    monkeypatch.setattr("pithos.eval.subjects.agent.AgentSubject.run", fake)
+    args = [
+        "run", "--model", "qwen3.8:latest", "--suite", "smoke",
+        "--rounds", "1", "--sample-size", "2", "--seed", "19",
+        "--output-dir", str(tmp_path),
+    ]
+    assert main(args) == 0
+    folder, = tmp_path.iterdir()
+    report = json.loads((folder / "stats" / "report.json").read_text())
+    assert len(calls) == 2
+    assert report["class_report"]["qwen3.8:latest"]["accuracy_mean"] == 100
+    assert main([*args, "--resume", str(folder)]) == 0
+    assert len(calls) == 2
+    assert main(args) == 0
+    assert len(list(tmp_path.iterdir())) == 2 and calls[2:] == calls[:2]
+    args[2] = "different"
+    assert main([*args, "--resume", str(folder)]) != 0
+    assert "resume" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("use_yaml", [False, True])
+def test_llamacpp_server_run_forwards_model_and_endpoint(tmp_path, monkeypatch, use_yaml):
+    from io import BytesIO
+
+    model = "Qwen3.8-27B-UD-Q3_K_XL"
+    url = "http://127.0.0.1:8123/v1"
+    requests = []
+
+    def respond(request, timeout):
+        requests.append((request.full_url, json.loads(request.data)))
+        return BytesIO(
+            b'data: {"choices":[{"delta":{"content":"A"}}]}\n'
+            b'data: {"choices":[],"usage":{"prompt_tokens":8,"completion_tokens":1}}\n'
+            b'data: [DONE]\n'
+        )
+
+    monkeypatch.setattr("urllib.request.urlopen", respond)
+    if use_yaml:
+        config = tmp_path / "server.yaml"
+        config.write_text(yaml.safe_dump({
+            "subjects": {"qwen": {
+                "model": model, "provider": "llamacpp", "base_url": url,
+                "backend_options": {"top_k": 15},
+            }},
+            "suite": "smoke",
+        }))
+        source = ["--config", str(config)]
+    else:
+        source = ["--model", model, "--provider", "llama.cpp", "--base-url", url]
+    assert main(["run", *source, "--rounds", "1", "--max-cases", "1",
+                 "--output-dir", str(tmp_path)]) == 0
+    (endpoint, body), = requests
+    assert endpoint == url + "/chat/completions"
+    assert body["model"] == model
+    if use_yaml:
+        assert body["top_k"] == 15
+    case_file, = tmp_path.glob("*/cases/round_1/*.jsonl")
+    record = json.loads(case_file.read_text(encoding="utf-8"))
+    assert record["trace"]["total_prompt_tokens"] == 8
+    assert record["trace"]["total_completion_tokens"] == 1
+
+
+def test_run_rejects_ignored_server_url(capsys):
+    assert main(["run", "--model", "qwen", "--provider", "ollama",
+                 "--base-url", "http://127.0.0.1:8080"]) == 1
+    assert "--base-url" in capsys.readouterr().err
+
+
+def test_catalog_preview_and_offline_reasoning(tmp_path, monkeypatch, capsys):
+    from pithos.eval import SubjectRun
+
+    requests = []
+
+    def local(name, *, cache_dir, offline):
+        requests.append((name, offline))
+        path = tmp_path / f"{name}.jsonl"
+        row = {"id": name, "question": "Example?", "metadata": {"dataset": name}}
+        if name == "gsm8k":
+            row.update(type="free_form", correct_answer="42")
+        else:
+            row.update(type="multiple_choice", choices=["No", "Yes"], answer_index=1)
+        path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+        return path
+
+    monkeypatch.setattr("pithos.eval.datasets.catalog.ensure_dataset", local)
+    monkeypatch.setattr(
+        "pithos.eval.subjects.agent.AgentSubject.run",
+        lambda self, case, ctx: SubjectRun(self.name, case.case_id, "#### 42" if case.case_id == "gsm8k" else "B"),
+    )
+    assert main(["datasets", "install", "mmlu", "gsm8k"]) == 0
+    assert main(["datasets", "preview", "mmlu", "--limit", "1", "--offline"]) == 0
+    assert "Example?" in capsys.readouterr().out
+    assert main([
+        "run", "--model", "qwen", "--suite", "reasoning", "--offline",
+        "--output-dir", str(tmp_path), "--rounds", "1",
+    ]) == 0
+    report_path, = tmp_path.glob("*/stats/report.json")
+    report = json.loads(report_path.read_text())
+    assert set(report["per_dataset_stats"]["qwen"]) == {"mmlu", "arc-challenge", "gsm8k"}
+    assert report["class_report"]["qwen"]["macro_accuracy"] == 100
+    assert requests[:2] == [("mmlu", False), ("gsm8k", False)]
+    assert len(requests) == 6 and all(offline for _, offline in requests[2:])
+
+
+def test_compare_uses_registered_agents(tmp_path, monkeypatch):
+    from pithos.eval import SubjectRun
+
+    monkeypatch.setattr("pithos.ConfigManager.get_config", lambda *args: {"model": "local"})
+    monkeypatch.setattr(
+        "pithos.eval.subjects.agent.AgentSubject.run",
+        lambda self, case, ctx: SubjectRun(self.name, case.case_id, self.config["agent"]),
+    )
+    assert main([
+        "compare", "one", "two", "--suite", "smoke", "--max-cases", "1",
+        "--output-dir", str(tmp_path), "--rounds", "1",
+    ]) == 0
+    report_path, = tmp_path.glob("*/stats/report.json")
+    assert set(json.loads(report_path.read_text())["class_report"]) == {"one", "two"}
+
+
 def test_cli_list_suites(capsys):
     rc = main(["list-suites"])
     out = capsys.readouterr().out

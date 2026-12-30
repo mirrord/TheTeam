@@ -128,7 +128,7 @@ describe('fetchRuns', () => {
 // getRunDetail
 // ---------------------------------------------------------------------------
 
-describe('getRunDetail', () => {
+describe('benchmark runs', () => {
   it('stores run detail on success', async () => {
     const detail = {
       report: { config_name: 'cfg1', generated_at: '2025-01-01T00:00:00' },
@@ -139,6 +139,51 @@ describe('getRunDetail', () => {
     )
     await useBenchmarkStore.getState().getRunDetail('/results/run_001')
     expect(useBenchmarkStore.getState().selectedRunDetail?.report.config_name).toBe('cfg1')
+  })
+
+  describe('benchmark lifecycle', () => {
+    it('recovers the report if a fast benchmark completes before socket subscription', async () => {
+      const report = { config_name: 'quick', per_dataset_stats: { local: {} } }
+      const request = vi.spyOn(globalThis, 'fetch')
+        .mockResolvedValueOnce(Response.json({ run_id: 'run-1' }))
+        .mockResolvedValueOnce(Response.json({
+          run: { id: 'run-1', config_name: 'quick', completed: 2, total: 2, status: 'completed', report },
+        }))
+      const store = useBenchmarkStore.getState()
+      expect(await store.startRun({ name: 'quick', suite: 'smoke' }, { dry_run: true })).toBe(true)
+      await store.refreshActiveRun('run-1')
+      expect(request.mock.calls[0][0]).toBe('/api/v1/eval/runs')
+      expect(request.mock.calls[1][0]).toBe('/api/v1/eval/runs/active/run-1')
+      expect(useBenchmarkStore.getState().activeRun).toMatchObject({
+        status: 'completed', completed_cases: 2, total_cases: 2, report,
+      })
+    })
+
+    it('does not let a late status response overwrite the socket result', async () => {
+      const store = useBenchmarkStore.getState()
+      store.handleBenchmarkRunId({ run_id: 'old' })
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({
+        run: { id: 'old', status: 'running', total: 4, completed: 1 },
+      }))
+      const pending = store.refreshActiveRun('old')
+      store.handleBenchmarkComplete({ run_id: 'old', report: { config_name: 'done' }, case_count: 4 })
+      await pending
+      expect(useBenchmarkStore.getState().activeRun?.status).toBe('completed')
+      expect(useBenchmarkStore.getState().activeRun?.completed_cases).toBe(4)
+    })
+
+    it('surfaces launch failures and allows a new run after a terminal result', async () => {
+      const store = useBenchmarkStore.getState()
+      store.handleBenchmarkRunId({ run_id: 'first' })
+      store.handleBenchmarkError({ run_id: 'first', error: 'previous failure' })
+      vi.spyOn(globalThis, 'fetch')
+        .mockResolvedValueOnce(Response.json({ error: 'invalid model' }, { status: 400 }))
+        .mockResolvedValueOnce(Response.json({ run_id: 'second' }))
+      expect(await store.startRun({}, {})).toBe(false)
+      expect(useBenchmarkStore.getState().error).toBe('invalid model')
+      expect(await store.startRun({}, {})).toBe(true)
+      expect(useBenchmarkStore.getState().activeRun).toMatchObject({ run_id: 'second', status: 'starting' })
+    })
   })
 
   it('sets error on 404', async () => {

@@ -1,0 +1,66 @@
+[
+  {
+    "category": "update",
+    "seed_prompts": [
+      "For this chat, Mira is meeting the green boat at Dock 3.",
+      "Correction: the green boat has moved to Dock 8.",
+      "Theo will meet the blue boat at Dock 3."
+    ],
+    "recall_prompt": "For the green boat, give only the greeter's name and the current dock label, in that order separated by |.",
+    "expected_recall": "Mira|Dock 8"
+  },
+  {
+    "category": "distractor",
+    "seed_prompts": [
+      "The north greenhouse grows basil.",
+      "The south greenhouse grows mint and uses a red watering can.",
+      "The watering can for the north greenhouse is yellow.",
+      "The west greenhouse has a purple can and grows sage."
+    ],
+    "recall_prompt": "For the north greenhouse, reply only with herb|can color using the words from our chat.",
+    "expected_recall": "basil|yellow"
+  },
+  {
+    "category": "multiple_updates",
+    "seed_prompts": [
+      "For the Maple workshop: Sol is hosting in Room A on Monday.",
+      "Maple has moved to Friday. The Cedar workshop is still on Monday.",
+      "Replace Maple's host with Inez.",
+      "Cedar will be in Room B with Sol."
+    ],
+    "recall_prompt": "Give Maple's current details only, in the form host|room label|weekday.",
+    "expected_recall": "Inez|Room A|Friday"
+  },
+  {
+    "category": "update",
+    "seed_prompts": [
+      "Our kite is called Comet. Its tail is silver and its frame is bamboo.",
+      "The spare kite, Atlas, has an orange tail and a pine frame.",
+      "Comet now has a violet tail; its frame has not changed."
+    ],
+    "recall_prompt": "Reply with only Comet's current tail color|frame material, in that order.",
+    "expected_recall": "violet|bamboo"
+  },
+  {
+    "category": "distractor",
+    "seed_prompts": [
+      "Priya ordered the pear tart.",
+      "Rae ordered the plum tart and a coffee.",
+      "Priya added a tea to her order.",
+      "Rae changed the coffee to lemonade."
+    ],
+    "recall_prompt": "Give only Priya's dessert and drink as dessert|drink. Include the fruit and the word tart; omit articles.",
+    "expected_recall": "pear tart|tea"
+  },
+  {
+    "category": "multiple_updates",
+    "seed_prompts": [
+      "In our puzzle, the owl token is in Box 1 and the seal token is in Box 2.",
+      "Move the owl token to Box 4.",
+      "Move the seal token into the old owl box, Box 1.",
+      "The lynx token is in Box 3. Move the owl token again, to Box 2."
+    ],
+    "recall_prompt": "List only the final box labels for owl, seal and lynx in that order. Include the word Box for each label and separate them with |.",
+    "expected_recall": "Box 2|Box 1|Box 3"
+  }
+]

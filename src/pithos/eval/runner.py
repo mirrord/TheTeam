@@ -20,9 +20,13 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 import traceback
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from dataclasses import replace
+from threading import Thread
 from typing import Any, Iterable, Optional
+from urllib.parse import quote
 
 from .config import EvalConfig
 from .models import (
@@ -34,7 +38,9 @@ from .models import (
     TaskCase,
     TrajectoryIssue,
 )
-from .serde import dump_record, load_records
+from .run_manifest import prepare_run
+from .selection import select_cases
+from .serde import dump_record, load_records, restore_trace
 
 logger = logging.getLogger(__name__)
 
@@ -49,8 +55,9 @@ def _ensure_dir(path: str) -> None:
 
 
 def _case_file(run_dir: str, round_num: int, subject: str, task: str) -> str:
+    filename = f"{quote(subject, safe='')}__{quote(task, safe='')}.jsonl"
     return os.path.join(
-        run_dir, "cases", f"round_{round_num}", f"{subject}__{task}.jsonl"
+        run_dir, "cases", f"round_{round_num}", filename
     )
 
 
@@ -80,6 +87,7 @@ class EvalRunner:
         self.resume = resume
         self.write_outputs = write_outputs
         self.max_cases_per_task = max_cases_per_task
+        self._unfinished: dict[str, Future[SubjectRun]] = {}
 
         self.subjects = subjects or self._build_subjects()
         self.tasks = tasks or self._build_tasks()
@@ -100,7 +108,21 @@ class EvalRunner:
     def _build_tasks(self) -> dict[str, Any]:
         from .tasks.base import build_task
 
-        return {name: build_task(spec) for name, spec in self.config.tasks.items()}
+        tasks = {}
+        for name, spec in self.config.tasks.items():
+            if "catalog" in spec.dataset:
+                from .datasets.catalog import ensure_dataset
+
+                path = ensure_dataset(
+                    spec.dataset["catalog"],
+                    cache_dir=self.config.cache_dir,
+                    offline=self.config.offline,
+                )
+                spec = replace(spec, dataset={**spec.dataset, "path": str(path)})
+            if spec.dataset.get("type") == "multiple_choice":
+                spec = replace(spec, dataset={"seed": self.config.execution.seed, **spec.dataset})
+            tasks[name] = build_task(spec)
+        return tasks
 
     def _build_analyzers(self) -> list[Any]:
         from .trace.analyzers import build_analyzer
@@ -116,19 +138,46 @@ class EvalRunner:
     # Public API
     # ------------------------------------------------------------------
 
-    def run(self) -> list[CaseRecord]:
+    def selected_cases(self) -> dict[str, list[TaskCase]]:
+        execution = self.config.execution
+        execution.validate()
+        if not self.subjects or not self.tasks:
+            raise ValueError("An evaluation requires at least one subject and one task")
+        if self.max_cases_per_task is not None and self.max_cases_per_task < 1:
+            raise ValueError("max_cases must be positive")
+        name = self.config.name
+        if not name or any(c in name for c in "/\\:") or name in (".", ".."):
+            raise ValueError(f"Invalid evaluation name: {name!r}")
+        filenames = {
+            _case_file("", 1, subject, task).casefold()
+            for subject in self.subjects for task in self.tasks
+        }
+        if len(filenames) != len(self.subjects) * len(self.tasks):
+            raise ValueError("Subject and task names produce conflicting output paths")
+        return {
+            name: select_cases(
+                task.cases(), seed=execution.seed, sample_size=execution.sample_size,
+                limit=self.max_cases_per_task,
+            )
+            for name, task in self.tasks.items()
+        }
+
+    def run(
+        self, *, selections: Optional[dict[str, list[TaskCase]]] = None
+    ) -> list[CaseRecord]:
         """Execute the configured matrix and return all case records."""
         all_records: list[CaseRecord] = []
-        rounds = max(1, int(self.config.execution.rounds))
-
-        if self.write_outputs:
-            _ensure_dir(self.config.run_dir)
+        if selections is None:
+            selections = self.selected_cases()
+        rounds = self.config.execution.rounds
+        prepare_run(
+            self.config, list(self.subjects), selections, self.resume,
+            self.write_outputs, self.analyzer_context.price_map,
+        )
 
         for round_num in range(1, rounds + 1):
             for task_name, task in self.tasks.items():
-                cases = list(task.cases())
-                if self.max_cases_per_task is not None:
-                    cases = cases[: self.max_cases_per_task]
+                cases = selections[task_name]
                 round_records = self._run_round(round_num, task_name, task, cases)
                 all_records.extend(round_records)
 
@@ -171,10 +220,7 @@ class EvalRunner:
                 for subject_name, subject in self.subjects.items()
             }
             for fut in as_completed(futures):
-                try:
-                    records.extend(fut.result())
-                except Exception:  # pragma: no cover - propagated via logger
-                    logger.exception("Subject %s failed catastrophically", futures[fut])
+                records.extend(fut.result())
         return records
 
     # ------------------------------------------------------------------
@@ -192,32 +238,63 @@ class EvalRunner:
     ) -> list[CaseRecord]:
         records: list[CaseRecord] = []
         out_file = _case_file(self.config.run_dir, round_num, subject_name, task_name)
-        done_case_ids: set[str] = set()
-        if self.resume:
+        completed: dict[str, CaseRecord] = {}
+        if self.resume and (self.write_outputs or self.config.resume_dir):
             for prior in load_records(out_file):
-                cid = prior.get("case_id")
-                if cid:
-                    done_case_ids.add(cid)
-                    records.append(self._record_from_dict(prior))
+                cid = prior["case_id"]
+                if cid in completed:
+                    raise ValueError(f"Duplicate case {cid!r} in {out_file}")
+                completed[cid] = self._record_from_dict(prior)
 
         if self.write_outputs:
             _ensure_dir(os.path.dirname(out_file))
 
         for index, case in enumerate(cases):
-            if case.case_id in done_case_ids:
+            if case.case_id in completed:
+                records.append(completed[case.case_id])
                 continue
             record = self._evaluate_case(
                 round_num, subject_name, subject, task_name, task, case, index
             )
             records.append(record)
             if self.write_outputs:
+                saved = replace(
+                    record,
+                    trace=record.trace if self.config.output.save_traces else None,
+                    metrics_snapshot=record.metrics_snapshot if self.config.output.save_metrics else {},
+                )
+                if saved.trace and not self.config.output.save_metrics:
+                    saved.trace = replace(saved.trace, metrics_snapshot={})
                 with open(out_file, "a", encoding="utf-8") as fh:
-                    fh.write(dump_record(record) + "\n")
+                    fh.write(dump_record(saved) + "\n")
         return records
 
     # ------------------------------------------------------------------
     # Single case evaluation (with retry on subject error)
     # ------------------------------------------------------------------
+
+    def _attempt(
+        self, name: str, subject: Any, case: TaskCase, ctx: RunContext
+    ) -> SubjectRun:
+        # A blocked backend cannot safely be killed or reused by a retry.
+        pending = self._unfinished.get(name)
+        if pending is not None and not pending.done():
+            raise TimeoutError("Previous timeout: subject is still running")
+        result: Future[SubjectRun] = Future()
+
+        def invoke() -> None:
+            try:
+                result.set_result(subject.run(case, ctx))
+            except BaseException as exc:
+                result.set_exception(exc)
+
+        timeout = self.config.execution.timeout
+        Thread(target=invoke, daemon=True, name=f"eval-{name}").start()
+        try:
+            return result.result(timeout=timeout)
+        except TimeoutError as exc:
+            self._unfinished[name] = result
+            raise TimeoutError(f"Subject timeout after {timeout:g}s") from exc
 
     def _evaluate_case(
         self,
@@ -229,22 +306,33 @@ class EvalRunner:
         case: TaskCase,
         case_index: int,
     ) -> CaseRecord:
-        ctx = RunContext(
-            round_num=round_num,
-            case_index=case_index,
-            tool_registry=self.tool_registry,
-        )
-
+        started = time.monotonic()
+        metadata = dict(case.metadata)
+        spec = self.config.tasks.get(task_name)
+        metadata.setdefault("dataset", (spec.dataset.get("builtin") if spec else None) or task_name)
         retries = max(0, int(self.config.execution.num_retries))
         last_error: Optional[str] = None
         run: Optional[SubjectRun] = None
         for attempt in range(retries + 1):
+            ctx = RunContext(
+                round_num=round_num,
+                case_index=case_index,
+                tool_registry=self.tool_registry,
+                extras={
+                    "timeout": self.config.execution.timeout,
+                    "isolate_cases": self.config.execution.isolate_cases,
+                },
+            )
             try:
-                run = subject.run(case, ctx)
+                run = self._attempt(subject_name, subject, case, ctx)
                 if run.error is None:
                     last_error = None
                     break
                 last_error = run.error
+            except TimeoutError as exc:
+                last_error = f"TimeoutError: {exc}"
+                run = None
+                break
             except Exception as exc:
                 last_error = f"{type(exc).__name__}: {exc}"
                 logger.warning(
@@ -256,17 +344,19 @@ class EvalRunner:
                 )
                 run = None
 
-        if run is None:
-            # All attempts crashed — fabricate a failure record.
+        if run is None or last_error is not None:
             return CaseRecord(
                 subject_name=subject_name,
                 case_id=case.case_id,
                 round_num=round_num,
+                task_name=task_name,
                 task_type=case.task_type,
-                output="",
+                output=run.output if run else "",
                 grade=GradeResult(grader="error", score=0.0, passed=False),
                 error=last_error or "subject raised",
-                metadata=dict(case.metadata),
+                metadata=metadata,
+                trace=run.trace if run else None,
+                latency_ms=(time.monotonic() - started) * 1000,
             )
 
         # Trajectory analyzers.
@@ -290,7 +380,10 @@ class EvalRunner:
         ctx.extras["subject_run"] = run
         try:
             grade = task.grade(case, run.output, ctx)
+            if grade.detail.get("error"):
+                last_error = f"Grader error: {grade.detail['error']}"
         except Exception as exc:
+            last_error = f"Grader error: {exc}"
             logger.warning(
                 "Grader for task %s raised on %s/%s: %s",
                 task_name,
@@ -319,6 +412,7 @@ class EvalRunner:
             subject_name=subject_name,
             case_id=case.case_id,
             round_num=round_num,
+            task_name=task_name,
             task_type=case.task_type,
             output=run.output,
             grade=grade,
@@ -326,11 +420,15 @@ class EvalRunner:
             trace=trace,
             metrics_snapshot=snapshot,
             error=last_error,
-            metadata=dict(case.metadata),
+            metadata=metadata,
+            latency_ms=(
+                trace.end_to_end_ms if trace and trace.end_to_end_ms
+                else (time.monotonic() - started) * 1000
+            ),
         )
 
     # ------------------------------------------------------------------
-    # JSONL → CaseRecord rehydration (shallow, for resume)
+    # JSONL → CaseRecord rehydration
     # ------------------------------------------------------------------
 
     @staticmethod
@@ -365,11 +463,13 @@ class EvalRunner:
             subject_name=data.get("subject_name", ""),
             case_id=data.get("case_id", ""),
             round_num=int(data.get("round_num", 1)),
+            task_name=data.get("task_name", ""),
             task_type=data.get("task_type", ""),
             output=data.get("output", ""),
             grade=grade,
             issues=issues,
-            trace=None,  # traces aren't re-hydrated for resume
+            trace=restore_trace(data.get("trace")),
+            latency_ms=data.get("latency_ms"),
             metrics_snapshot=dict(data.get("metrics_snapshot") or {}),
             error=data.get("error"),
             metadata=dict(data.get("metadata") or {}),

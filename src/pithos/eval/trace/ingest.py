@@ -21,13 +21,9 @@ def _sum_token_usage(snapshot: dict) -> tuple[int, int, float]:
 
 
 def extract_tool_calls_from_snapshot(snapshot: dict) -> list[dict[str, Any]]:
-    """Flatten the per-tool metrics into a list of call summaries.
-
-    The :class:`MetricsCollector` aggregates per-tool, so individual call
-    timing is lost; we surface one entry per tool name with totals so
-    downstream analyzers (e.g. tool hallucination) can iterate over the
-    tools that were actually invoked.
-    """
+    """Use ordered evaluation events or fall back to legacy per-tool totals."""
+    if "tool_events" in snapshot:
+        return list(snapshot["tool_events"])
     out: list[dict[str, Any]] = []
     for tool_name, data in (snapshot.get("tool_calls") or {}).items():
         out.append(

@@ -37,6 +37,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+eval = [
+  "pyarrow>=15.0.0",
+]
 test = [
   "pytest>=7.0",
   "pytest-benchmark>=4.0",

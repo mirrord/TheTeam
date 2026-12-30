@@ -45,8 +45,25 @@ class OllamaAgent(Agent):
             stream=True,
         )
         for chunk in raw_stream:
-            token = chunk.message.content or ""
-            yield token, chunk
+            if isinstance(chunk, dict):
+                token = chunk["message"].get("content")
+            else:
+                token = chunk.message.content
+            yield token or "", chunk
+
+    def _extract_token_usage(self, last_chunk: Any) -> tuple[int, int]:
+        """Read Ollama's final stream counters, falling back to legacy usage."""
+        prompt, completion = super()._extract_token_usage(last_chunk)
+        if isinstance(last_chunk, dict):
+            prompt_count = last_chunk.get("prompt_eval_count")
+            eval_count = last_chunk.get("eval_count")
+        else:
+            prompt_count = getattr(last_chunk, "prompt_eval_count", None)
+            eval_count = getattr(last_chunk, "eval_count", None)
+        return (
+            prompt_count if isinstance(prompt_count, int) else prompt,
+            eval_count if isinstance(eval_count, int) else completion,
+        )
 
     def _wrap_backend_error(self, exc: BaseException) -> BaseException:
         # Preserve Ollama-native errors so existing callers can catch them.

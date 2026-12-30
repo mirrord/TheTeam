@@ -53,7 +53,7 @@ def test_multiple_choice_dataset_loads_cases(tmp_path):
     assert cases[1].metadata.get("category") == "math"
 
 
-def test_multiple_choice_dataset_skips_record_with_missing_correct(tmp_path):
+def test_multiple_choice_dataset_rejects_record_with_missing_correct(tmp_path):
     bad = [
         {
             "question": "Q",
@@ -64,7 +64,127 @@ def test_multiple_choice_dataset_skips_record_with_missing_correct(tmp_path):
     p = tmp_path / "bad.json"
     p.write_text(json.dumps(bad), encoding="utf-8")
     ds = MultipleChoiceDataset(str(p), shuffle_choices=False)
-    assert list(ds.cases()) == []
+    with pytest.raises(ValueError, match="correct_answer"):
+        list(ds.cases())
+
+
+def test_jsonl_streams_canonical_cases_and_reports_bad_line(tmp_path):
+    path = tmp_path / "cache.jsonl"
+    metadata = {"dataset": "mmlu", "subject": "math", "split": "test", "revision": "v1"}
+    row = {
+        "id": "mmlu:math:42",
+        "type": "multiple_choice",
+        "question": "2+3?",
+        "choices": ["1", "2", "3", "4", "5"],
+        "answer_index": 4,
+        "metadata": metadata,
+    }
+    path.write_text(json.dumps(row) + "\ninvalid\n", encoding="utf-8")
+    ds = build_dataset({"type": row["type"], "path": path, "shuffle_choices": False})
+    cases = iter(ds)
+    case = next(cases)
+    assert case.case_id == row["id"]
+    assert case.expected == "E"
+    assert "E. 5" in case.prompt and "example" not in case.prompt
+    assert metadata.items() <= case.metadata.items()
+    assert case.metadata["correct_answer"] == "5"
+    with pytest.raises(ValueError, match=r"cache\.jsonl.*2"):
+        next(cases)
+
+
+def test_mmlu_shuffle_is_repeatable_and_independent_of_row_order(tmp_path):
+    path = tmp_path / "mmlu.jsonl"
+    rows = [
+        {"id": key, "question": "Q", "choices": list("abcdef"), "answer": 0}
+        for key in ("x", "y")
+    ]
+
+    def load(**kwargs):
+        spec = {"type": "multiple_choice", "path": path, **kwargs}
+        return {c.case_id: c for c in build_dataset(spec).cases()}
+
+    path.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+    state = random.getstate()
+    cases = load()
+    assert random.getstate() == state
+    path.write_text("\n".join(map(json.dumps, reversed(rows))), encoding="utf-8")
+    assert cases == load(seed=0)
+    assert cases != load(seed=73)
+    for case in cases.values():
+        assert case.metadata["choices"]["ABCDEF".index(case.expected)] == "a"
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"id": ""},
+        {"question": " "},
+        {"type": "free_form"},
+        {"metadata": []},
+        {"answer_index": -1},
+        {"answer_index": 2},
+        {"answer_index": True},
+        {"answer_index": "0"},
+        {"choices": "ab"},
+        {"choices": ["a", ""]},
+        {"choices": ["a", 1]},
+        {"choices": ["a"]},
+        {"choices": [str(i) for i in range(27)]},
+        {"answer": 1},
+        {"correct_answer": "b"},
+        {"multiple_choice": ["a", "b"]},
+    ],
+)
+def test_invalid_mc_rows_are_identified(tmp_path, changes):
+    path = tmp_path / "invalid.jsonl"
+    row = {"id": "q1", "question": "Q", "choices": ["a", "b"], "answer_index": 0}
+    path.write_text(json.dumps({**row, **changes}), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"invalid\.jsonl.*1"):
+        list(MultipleChoiceDataset(path).cases())
+
+
+def test_ambiguous_legacy_answer_rejected(tmp_path):
+    path = tmp_path / "duplicates.json"
+    row = {"question": "Q", "multiple_choice": ["a", "a"], "correct_answer": "a"}
+    path.write_text(json.dumps([row]), encoding="utf-8")
+    with pytest.raises(ValueError, match="correct_answer"):
+        list(MultipleChoiceDataset(path).cases())
+
+
+def test_gsm8k_jsonl_uses_stable_unique_ids_and_numeric_prompt(tmp_path):
+    path = tmp_path / "gsm8k.jsonl"
+    row = {
+        "id": "gsm8k:test:9",
+        "type": "free_form",
+        "question": "How many?",
+        "correct_answer": "1234",
+        "metadata": {"dataset": "gsm8k", "split": "test", "revision": "v1"},
+    }
+    path.write_text("\n".join([json.dumps(row)] * 2), encoding="utf-8")
+    cases = iter(FreeFormDataset(path))
+    case = next(cases)
+    assert case.case_id == row["id"]
+    assert case.metadata == row["metadata"]
+    assert case.expected == "1234"
+    assert case.prompt.startswith("How many?") and "####" in case.prompt
+    with pytest.raises(ValueError, match="duplicate"):
+        next(cases)
+
+
+@pytest.mark.parametrize("answer", [None, "", "2 or 3", "NaN"])
+def test_invalid_gsm8k_answers_rejected(tmp_path, answer):
+    path = tmp_path / "gsm8k.jsonl"
+    row = {"question": "Q", "correct_answer": answer, "metadata": {"dataset": "gsm8k"}}
+    path.write_text(json.dumps(row), encoding="utf-8")
+    with pytest.raises(ValueError, match="correct_answer"):
+        list(FreeFormDataset(path).cases())
+
+
+def test_linguistic_picnic_table_answer():
+    ds = build_dataset({"type": "multiple_choice", "builtin": "linguistic_basic"})
+    case = next(c for c in ds.cases() if c.metadata["index"] == 12)
+    assert case.metadata["human_answer"] == "Charlie"
+    assert case.metadata["choices"]["ABCD".index(case.expected)] == "'Charlie'"
 
 
 def test_multiple_choice_dataset_shuffle(tmp_path):

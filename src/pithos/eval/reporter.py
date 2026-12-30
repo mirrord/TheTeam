@@ -19,12 +19,13 @@ import logging
 import os
 import random
 from collections import defaultdict
-from statistics import mean as _mean, pstdev as _pstdev
+from math import ceil
+from statistics import mean as _mean, median, pstdev as _pstdev
 from typing import Any, Iterable, Optional
 
 from .metrics_view import build_class_report
 from .models import CaseRecord, EvalReport
-from .serde import _default
+from .serde import _default, load_records
 
 logger = logging.getLogger(__name__)
 
@@ -82,7 +83,19 @@ class Reporter:
             rounds=self.rounds,
             case_records=records,
         )
-        report.per_subject_stats = self._per_subject_stats(records)
+        grouped: dict[str, list[CaseRecord]] = defaultdict(list)
+        for record in records:
+            grouped[record.subject_name].append(record)
+        for subject, recs in grouped.items():
+            datasets: dict[str, list[CaseRecord]] = defaultdict(list)
+            for record in recs:
+                datasets[record.dataset_name].append(record)
+            stats = self._stats(recs)
+            report.per_subject_stats[subject] = stats
+            report.per_dataset_stats[subject] = {
+                name: stats.copy() if len(datasets) == 1 else self._stats(items)
+                for name, items in datasets.items()
+            }
         # build_class_report returns sorted list[dict]; index by subject for
         # the structured class_report attribute.
         rows = build_class_report(report, price_map=self.price_map)
@@ -90,30 +103,35 @@ class Reporter:
         report.issues_by_subject = self._issues_by_subject(records)
         return report
 
-    def _per_subject_stats(
-        self, records: list[CaseRecord]
-    ) -> dict[str, dict[str, Any]]:
-        by_subject: dict[str, list[CaseRecord]] = defaultdict(list)
-        for r in records:
-            by_subject[r.subject_name].append(r)
-
-        stats: dict[str, dict[str, Any]] = {}
-        for subject, recs in by_subject.items():
-            scores = [r.grade.score for r in recs]
-            ci_lo, ci_hi = _bootstrap_ci(scores, n=self.bootstrap_n)
-            stats[subject] = {
-                "mean_score": round(_mean(scores), 4) if scores else 0.0,
-                "std_dev_score": round(_pstdev(scores), 4) if len(scores) > 1 else 0.0,
-                "ci_lower": round(ci_lo, 4),
-                "ci_upper": round(ci_hi, 4),
-                "pass_rate": (
-                    round(sum(1 for r in recs if r.grade.passed) / len(recs), 4)
-                    if recs
-                    else 0.0
-                ),
-                "case_count": len(recs),
-            }
-        return stats
+    def _stats(self, recs: list[CaseRecord]) -> dict[str, Any]:
+        # Repeat rounds measure the same questions, not independent samples.
+        questions: dict[tuple[str, str, str], list[float]] = defaultdict(list)
+        for r in recs:
+            questions[(r.dataset_name, r.task_name, r.case_id)].append(r.grade.score)
+        means = [_mean(questions[key]) for key in sorted(questions)]
+        ci_lo, ci_hi = _bootstrap_ci(means, n=self.bootstrap_n)
+        scores = [r.grade.score for r in recs]
+        compliance = [
+            bool(r.grade.detail["format_compliant"])
+            for r in recs if "format_compliant" in r.grade.detail
+        ]
+        latencies = sorted(r.duration_ms for r in recs if r.duration_ms)
+        return {
+            "mean_score": round(_mean(scores), 4),
+            "std_dev_score": round(_pstdev(scores), 4),
+            "ci_lower": round(ci_lo, 4),
+            "ci_upper": round(ci_hi, 4),
+            "pass_rate": round(sum(bool(r.grade.passed) for r in recs) / len(recs), 4),
+            "case_count": len(recs),
+            "unique_cases": len(questions),
+            "error_count": sum(r.error is not None for r in recs),
+            "timeout_count": sum("timeout" in (r.error or "").lower() for r in recs),
+            "format_compliance": round(_mean(compliance), 4) if compliance else None,
+            "latency_ms_median": round(median(latencies), 1) if latencies else None,
+            "latency_ms_p95": (
+                round(latencies[ceil(0.95 * len(latencies)) - 1], 1) if latencies else None
+            ),
+        }
 
     @staticmethod
     def _issues_by_subject(records: list[CaseRecord]) -> dict[str, list]:
@@ -141,6 +159,7 @@ class Reporter:
             "rounds": report.rounds,
             "generated_at": report.generated_at,
             "per_subject_stats": report.per_subject_stats,
+            "per_dataset_stats": report.per_dataset_stats,
             "class_report": report.class_report,
             "issues_by_subject": {
                 k: [i for i in v] for k, v in report.issues_by_subject.items()
@@ -149,24 +168,35 @@ class Reporter:
         with open(report_path, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, default=_default, indent=2)
 
-        rows = list(report.class_report.values())
-        if rows:
-            with open(csv_path, "w", encoding="utf-8", newline="") as fh:
+        dataset_path = os.path.join(stats_dir, "dataset_report.csv")
+        dataset_rows = [
+            {"subject": subject, "dataset": name, **stats}
+            for subject, datasets in report.per_dataset_stats.items()
+            for name, stats in datasets.items()
+        ]
+        for path, rows in (
+            (csv_path, list(report.class_report.values())),
+            (dataset_path, dataset_rows),
+        ):
+            if not rows:
+                continue
+            with open(path, "w", encoding="utf-8", newline="") as fh:
                 writer = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
                 writer.writeheader()
                 for row in rows:
                     writer.writerow(row)
 
-        return {"report_json": report_path, "class_report_csv": csv_path}
+        return {
+            "report_json": report_path,
+            "class_report_csv": csv_path,
+            "dataset_report_csv": dataset_path,
+        }
 
 
 def load_records_from_run_dir(run_dir: str) -> list[CaseRecord]:
     """Rehydrate all ``CaseRecord`` objects from a previous run directory.
 
-    Walks ``{run_dir}/cases/round_*/*.jsonl``. Traces are *not*
-    reconstructed (analyzers should be re-run on the original traces
-    if needed); this is enough for re-aggregation via
-    :meth:`Reporter.build_report`.
+    Walks ``{run_dir}/cases/round_*/*.jsonl`` including any stored traces.
     """
     from .runner import EvalRunner  # local import — avoid module cycle
 
@@ -181,14 +211,6 @@ def load_records_from_run_dir(run_dir: str) -> list[CaseRecord]:
         for fname in sorted(os.listdir(full)):
             if not fname.endswith(".jsonl"):
                 continue
-            with open(os.path.join(full, fname), "r", encoding="utf-8") as fh:
-                for line in fh:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        data = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    records.append(EvalRunner._record_from_dict(data))
+            for data in load_records(os.path.join(full, fname)):
+                records.append(EvalRunner._record_from_dict(data))
     return records

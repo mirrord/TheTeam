@@ -4,8 +4,13 @@ Exposes listing of eval configs, past run results, and benchmark lifecycle
 (start/stop/status) under the ``/api/v1/eval`` prefix.
 """
 
+import json
 import logging
+from itertools import islice
+
 from flask import Blueprint, request, jsonify
+from pithos.eval.config import SUITES
+from pithos.eval.datasets import catalog
 from theteam.api import API_PREFIX
 from theteam.services.eval_service import EvalService
 
@@ -14,6 +19,64 @@ bp = Blueprint("eval", __name__, url_prefix=f"{API_PREFIX}/eval")
 
 # Module-level service instance (mirrors chat.py / tools.py pattern).
 eval_service = EvalService()
+
+
+def _dataset_info(name: str, installed: bool) -> dict:
+    spec = catalog.CATALOG[name]
+    return {
+        "name": name,
+        "source": spec.source,
+        "revision": spec.revision,
+        "license": spec.license,
+        "count": spec.count,
+        "installed": installed,
+    }
+
+
+@bp.get("/datasets")
+def list_datasets():
+    """Inspect the shared CLI cache without triggering any downloads."""
+    datasets = []
+    for name in catalog.CATALOG:
+        try:
+            catalog.ensure_dataset(name, offline=True)
+        except FileNotFoundError:
+            datasets.append(_dataset_info(name, False))
+        else:
+            datasets.append(_dataset_info(name, True))
+    suites = {**SUITES, **{name: [name] for name in catalog.CATALOG}}
+    return jsonify(datasets=datasets, suites=suites)
+
+
+@bp.post("/datasets/<name>/install")
+def install_dataset(name: str):
+    if name not in catalog.CATALOG:
+        return jsonify(error="Unknown benchmark dataset"), 404
+    try:
+        catalog.ensure_dataset(name, offline=False)
+    except (OSError, ValueError, RuntimeError) as exc:
+        logger.error("Could not install %s: %s", name, exc)
+        return jsonify(error=str(exc)), 502
+    return jsonify(dataset=_dataset_info(name, True))
+
+
+@bp.get("/datasets/<name>/preview")
+def preview_dataset(name: str):
+    if name not in catalog.CATALOG:
+        return jsonify(error="Unknown benchmark dataset"), 404
+    limit = request.args.get("limit", "3")
+    if not limit.isascii() or not limit.isdigit() or len(limit) > 2 or not 1 <= int(limit) <= 20:
+        return jsonify(error="Preview limit must be between 1 and 20"), 400
+    try:
+        path = catalog.ensure_dataset(name, offline=True)
+        with path.open(encoding="utf-8") as stream:
+            rows = [json.loads(line) for line in islice(stream, int(limit))]
+    except FileNotFoundError:
+        return jsonify(error=f"Install {name} before previewing it"), 409
+    except (OSError, ValueError) as exc:
+        logger.error("Could not preview %s: %s", name, exc)
+        return jsonify(error=f"Cannot read {name} from the dataset cache"), 500
+    return jsonify(rows=rows)
 
 
 # ---------------------------------------------------------------------------
@@ -106,7 +169,7 @@ def start_run():
     Returns 202 with ``{"run_id": "..."}`` on success.
     """
     data = request.get_json(silent=True)
-    if not data or "config" not in data:
+    if not isinstance(data, dict) or not isinstance(data.get("config"), dict):
         return jsonify({"error": "JSON body with 'config' field is required"}), 400
 
     config_data = data["config"]

@@ -47,12 +47,12 @@ def build_class_report(
     rows: list[dict[str, Any]] = []
     for subject, records in by_subject.items():
         accuracy = _mean(r.grade.score for r in records) if records else 0.0
-        latencies = [
-            r.trace.end_to_end_ms
-            for r in records
-            if r.trace is not None and r.trace.end_to_end_ms
-        ]
+        latencies = [r.duration_ms for r in records if r.duration_ms]
         latency_avg = _mean(latencies) if latencies else 0.0
+        dataset_scores: dict[str, list[float]] = defaultdict(list)
+        for r in records:
+            dataset_scores[r.dataset_name].append(r.grade.score)
+        macro = _mean(_mean(scores) for scores in dataset_scores.values())
 
         # Cost: aggregate from per-record snapshot + price_map; fall back
         # to any "cost_estimate" issues emitted by CostAnalyzer.
@@ -97,6 +97,8 @@ def build_class_report(
                 "cost_usd": round(cost_total, 6),
                 "latency_ms_avg": round(latency_avg, 1),
                 "accuracy_mean": round(accuracy, 2),
+                "macro_accuracy": round(macro, 2),
+                "error_count": sum(r.error is not None for r in records),
                 "stability_std_dev": round(stab_std, 2),
                 "stability_rounds": len(round_means),
                 "security": (

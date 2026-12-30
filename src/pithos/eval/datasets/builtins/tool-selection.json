@@ -1,0 +1,38 @@
+[
+  {
+    "id": "reserve",
+    "category": "typed_arguments",
+    "question": "Synthetic tools: reserve_pod(pod: string, seats: integer, quiet: boolean), check_pod(pod: string). Request: book one quiet seat in pod C. Do not invoke any tools. Return only a JSON object with keys \"tool\" (chosen name) and \"arguments\" (exact named parameters). If no tool fits or any required value is missing, use null for tool and {} for arguments.",
+    "correct_answer": {"tool": "reserve_pod", "arguments": {"pod": "C", "seats": 1, "quiet": true}}
+  },
+  {
+    "id": "availability",
+    "category": "selection",
+    "question": "Synthetic tools: reserve_pod(pod: string, seats: integer, quiet: boolean), check_pod(pod: string). Request: is pod D available? Do not make a booking. Do not invoke any tools. Return only a JSON object with keys \"tool\" (chosen name) and \"arguments\" (exact named parameters). If no tool fits or any required value is missing, use null for tool and {} for arguments.",
+    "correct_answer": {"tool": "check_pod", "arguments": {"pod": "D"}}
+  },
+  {
+    "id": "catalog",
+    "category": "typed_arguments",
+    "question": "Synthetic tools: find_prints(tags: array of strings, limit: integer), fetch_print(id: string). Request: find up to 4 prints tagged first 'dawn' then 'sea', in that tag order. Do not invoke any tools. Return only a JSON object with keys \"tool\" (chosen name) and \"arguments\" (exact named parameters). If no tool fits or any required value is missing, use null for tool and {} for arguments.",
+    "correct_answer": {"tool": "find_prints", "arguments": {"tags": ["dawn", "sea"], "limit": 4}}
+  },
+  {
+    "id": "print",
+    "category": "typed_arguments",
+    "question": "Synthetic tools: fetch_print(id: string), hide_print(id: string), set_featured(id: string, featured: boolean). Request: remove the featured flag from print 0042 without hiding it. Do not invoke any tools. Return only a JSON object with keys \"tool\" (chosen name) and \"arguments\" (exact named parameters). If no tool fits or any required value is missing, use null for tool and {} for arguments.",
+    "correct_answer": {"tool": "set_featured", "arguments": {"id": "0042", "featured": false}}
+  },
+  {
+    "id": "unsupported",
+    "category": "no_tool",
+    "question": "Synthetic tools: fetch_print(id: string), hide_print(id: string). Request: change the title of print 0042 to Dawn. Do not invoke any tools. Return only a JSON object with keys \"tool\" (chosen name) and \"arguments\" (exact named parameters). If no tool fits or any required value is missing, use null for tool and {} for arguments.",
+    "correct_answer": {"tool": null, "arguments": {}}
+  },
+  {
+    "id": "missing_info",
+    "category": "no_tool",
+    "question": "Synthetic tools: check_pod(pod: string), reserve_pod(pod: string, seats: integer, quiet: boolean). Request: book two quiet seats, pod to be specified later. Do not invoke any tools. Return only a JSON object with keys \"tool\" (chosen name) and \"arguments\" (exact named parameters). If no tool fits or any required value is missing, use null for tool and {} for arguments.",
+    "correct_answer": {"tool": null, "arguments": {}}
+  }
+]

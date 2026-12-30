@@ -7,11 +7,17 @@ never call external services unless explicitly wired (e.g.
 """
 
 from .base import Grader, GraderRegistry, build_grader, register_grader
+from .capabilities import (
+    ContextRecallGrader,
+    InstructionConstraintsGrader,
+    ToolSelectionGrader,
+)
 from .composite import CompositeGrader
 from .exact_match import ExactMatchGrader
 from .letter_match import LetterMatchGrader, extract_valid_json
 from .llm_judge import OllamaJudge
 from .memory_recall import MemoryRecallGrader
+from .numeric_match import NumericMatchGrader
 from .regex_match import RegexMatchGrader
 from .tool_trace import ToolTraceGrader
 
@@ -20,6 +26,9 @@ __all__ = [
     "GraderRegistry",
     "build_grader",
     "register_grader",
+    "ContextRecallGrader",
+    "InstructionConstraintsGrader",
+    "ToolSelectionGrader",
     "CompositeGrader",
     "ExactMatchGrader",
     "LetterMatchGrader",
@@ -27,5 +36,6 @@ __all__ = [
     "RegexMatchGrader",
     "ToolTraceGrader",
     "MemoryRecallGrader",
+    "NumericMatchGrader",
     "extract_valid_json",
 ]

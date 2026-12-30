@@ -246,6 +246,18 @@ class CaseRecord:
     metrics_snapshot: dict[str, Any] = field(default_factory=dict)
     error: Optional[str] = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    task_name: str = ""
+    latency_ms: Optional[float] = None
+
+    @property
+    def dataset_name(self) -> str:
+        return str(self.metadata.get("dataset") or self.task_name or self.task_type)
+
+    @property
+    def duration_ms(self) -> float:
+        if self.latency_ms is not None:
+            return self.latency_ms
+        return self.trace.end_to_end_ms if self.trace else 0.0
 
 
 @dataclass
@@ -265,3 +277,4 @@ class EvalReport:
     class_report: dict[str, dict[str, Any]] = field(default_factory=dict)
     issues_by_subject: dict[str, list[TrajectoryIssue]] = field(default_factory=dict)
     generated_at: datetime = field(default_factory=datetime.now)
+    per_dataset_stats: dict[str, dict[str, dict[str, Any]]] = field(default_factory=dict)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from threading import Event
 from datetime import datetime
 from typing import Any
 
@@ -176,6 +177,7 @@ def test_runner_no_resume_reruns(tmp_path):
     subj1 = _StubSubject("alpha", outputs=["a", "b"])
     task = _StubTask(_cases(), expected={"q1": "a", "q2": "b"})
     EvalRunner(config, subjects={"alpha": subj1}, tasks={"stub": task}).run()
+    original_dir = config.run_dir
 
     subj2 = _StubSubject("alpha", outputs=["a", "b"])
     runner = EvalRunner(
@@ -183,6 +185,100 @@ def test_runner_no_resume_reruns(tmp_path):
     )
     runner.run()
     assert subj2.calls == 2
+    from pithos.eval import load_records_from_run_dir
+
+    assert original_dir != config.run_dir
+    assert len(load_records_from_run_dir(original_dir)) == 2
+    assert len(load_records_from_run_dir(config.run_dir)) == 2
+
+
+@pytest.mark.parametrize("changed", ["data", "model", "limit"])
+def test_resume_refuses_mismatched_inputs(tmp_path, changed):
+    from pithos.eval import SubjectSpec
+
+    cfg = _make_config(tmp_path)
+    cfg.subjects["alpha"] = SubjectSpec("alpha", "agent", {"model": "one"})
+    task = _StubTask(_cases(), {})
+    subject = _StubSubject("alpha", outputs=["a"])
+    runner = EvalRunner(cfg, subjects={"alpha": subject}, tasks={"t": task})
+    runner.run()
+    if changed == "model":
+        cfg.subjects["alpha"].config["model"] = "two"
+    elif changed == "limit":
+        runner.max_cases_per_task = 1
+    else:
+        task._cases[0].prompt = "new question"
+    with pytest.raises(ValueError, match="resume"):
+        runner.run()
+    assert subject.calls == 2
+
+
+def test_backend_failure_cannot_pass_even_when_empty_is_expected(tmp_path):
+    cfg = _make_config(tmp_path)
+    subject = _StubSubject("alpha", outputs=[""], fail_until=5)
+    task = _StubTask(_cases()[:1], {"q1": ""})
+    record, = EvalRunner(cfg, subjects={"alpha": subject}, tasks={"t": task}).run()
+    assert record.error == "boom"
+    assert not record.grade.passed and record.grade.score == 0
+
+
+def test_timeout_does_not_retry_while_subject_still_running(tmp_path):
+    cfg = _make_config(tmp_path, retries=1)
+    cfg.execution.timeout = 0.05
+    release = Event()
+    calls = []
+
+    class Blocked:
+        def run(self, case, ctx):
+            calls.append(case.case_id)
+            release.wait(2)
+            return SubjectRun("alpha", case.case_id, "late")
+
+    try:
+        task = _StubTask(_cases(), {})
+        rows = EvalRunner(cfg, subjects={"alpha": Blocked()}, tasks={"t": task}).run()
+        assert calls == ["q1"]
+        assert all(r.error and "timeout" in r.error.lower() for r in rows)
+    finally:
+        release.set()
+
+
+def test_seeded_sample_balances_categories_and_repeats_across_rounds(tmp_path):
+    cfg = _make_config(tmp_path, rounds=2)
+    cfg.execution.sample_size = 4
+    cases = [
+        TaskCase(str(i), "free_form", "p", metadata={"subject": str(i % 2)})
+        for i in range(40)
+    ]
+    task = _StubTask(cases, {})
+    subject = _StubSubject("alpha", outputs=["answer"])
+
+    def sample(seed):
+        cfg.execution.seed = seed
+        rows = EvalRunner(
+            cfg, subjects={"alpha": subject}, tasks={"t": task}, write_outputs=False
+        ).run()
+        assert len(rows) == 8
+        assert [r.case_id for r in rows[:4]] == [r.case_id for r in rows[4:]]
+        assert sum(r.metadata["subject"] == "0" for r in rows[:4]) == 2
+        return [r.case_id for r in rows]
+
+    assert sample(42) == sample(42) != sample(43)
+
+
+def test_case_cap_stops_reading_the_stream(tmp_path):
+    class Stream(_StubTask):
+        def cases(self):
+            yield _cases()[0]
+            pytest.fail("read past the cap")
+
+    runner = EvalRunner(
+        _make_config(tmp_path),
+        subjects={"s": _StubSubject("s", outputs=["a"])},
+        tasks={"t": Stream([], {})},
+        max_cases_per_task=1,
+    )
+    assert len(runner.run()) == 1
 
 
 def test_runner_retries_on_error(tmp_path):

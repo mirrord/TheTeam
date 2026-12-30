@@ -142,6 +142,8 @@ class EvalService:
 
         Silently skips files that cannot be parsed.
         """
+        from pithos.eval.config import expand_tasks, is_eval_config
+
         search_dir = Path(config_dir) if config_dir else self.config_dir
         results: list[dict] = []
 
@@ -152,12 +154,14 @@ class EvalService:
             try:
                 with open(yaml_file, "r", encoding="utf-8") as fh:
                     data = yaml.safe_load(fh) or {}
-            except Exception as exc:
+                if not is_eval_config(data):
+                    continue
+                tasks = expand_tasks(data)
+            except (OSError, ValueError, TypeError, yaml.YAMLError) as exc:
                 logger.error("Failed to parse eval config %s: %s", yaml_file, exc)
                 continue
 
             subjects: dict = data.get("subjects") or {}
-            tasks: dict = data.get("tasks") or {}
             results.append(
                 {
                     "name": data.get("name", yaml_file.stem),
@@ -235,7 +239,7 @@ class EvalService:
                     # Sum case counts across subjects/rounds
                     total_cases = 0
                     for stats in per_subject.values():
-                        total_cases += stats.get("total_cases", 0)
+                        total_cases += stats.get("case_count", stats.get("total_cases", 0))
                     meta["case_count"] = total_cases
                 except Exception as exc:
                     logger.error("Failed to read report.json in %s: %s", entry, exc)
@@ -297,6 +301,8 @@ class EvalService:
                                     "case_id": obj.get("case_id", ""),
                                     "round_num": obj.get("round_num", round_num),
                                     "task_type": obj.get("task_type", ""),
+                                    "dataset": (obj.get("metadata") or {}).get("dataset")
+                                    or obj.get("task_name") or obj.get("task_type", ""),
                                     "output": obj.get("output", ""),
                                     "score": grade.get("score"),
                                     "passed": grade.get("passed"),
@@ -367,28 +373,13 @@ class EvalService:
         """Return current run state, excluding the ``stop_event`` object."""
         with self.lock:
             run = self.runs.get(run_id)
-        if run is None:
-            return None
-        return {k: v for k, v in run.items() if k != "stop_event"}
+            if run is None:
+                return None
+            return {k: v for k, v in run.items() if k != "stop_event"}
 
     # ------------------------------------------------------------------
     # Background execution
     # ------------------------------------------------------------------
-
-    def _count_total_cases(self, cfg: Any, max_cases: Optional[int] = None) -> int:
-        """Estimate total case × subject × round count."""
-        from pithos.eval.tasks.base import build_task  # noqa: PLC0415
-
-        total = 0
-        for task_spec in cfg.tasks.values():
-            try:
-                task = build_task(task_spec)
-                cases = list(task.cases())
-                n = len(cases) if max_cases is None else min(len(cases), max_cases)
-                total += n * len(cfg.subjects) * cfg.execution.rounds
-            except Exception:
-                pass
-        return total
 
     def _run_benchmark(
         self,
@@ -418,7 +409,19 @@ class EvalService:
             if max_cases is not None:
                 max_cases = int(max_cases)
 
-            total = self._count_total_cases(cfg, max_cases)
+            runner = _ProgressReportingEvalRunner(
+                cfg,
+                run_id=run_id,
+                stop_event=self.runs[run_id]["stop_event"],
+                runs_dict=self.runs,
+                runs_lock=self.lock,
+                socketio=socketio,
+                resume=False,
+                write_outputs=not dry_run,
+                max_cases_per_task=max_cases,
+            )
+            selections = runner.selected_cases()
+            total = sum(map(len, selections.values())) * len(cfg.subjects) * cfg.execution.rounds
             with self.lock:
                 self.runs[run_id]["total"] = total
 
@@ -438,19 +441,9 @@ class EvalService:
                     },
                 )
 
-            stop_event: threading.Event = self.runs[run_id]["stop_event"]
-            runner = _ProgressReportingEvalRunner(
-                cfg,
-                run_id=run_id,
-                stop_event=stop_event,
-                runs_dict=self.runs,
-                runs_lock=self.lock,
-                socketio=socketio,
-                resume=True,
-                write_outputs=not dry_run,
-                max_cases_per_task=max_cases,
-            )
-            records = runner.run()
+            records = runner.run(selections=selections)
+            if self.runs[run_id]["stop_event"].is_set():
+                raise InterruptedError("Benchmark stopped by user")
 
             reporter = Reporter(
                 config_name=cfg.name,
@@ -462,8 +455,12 @@ class EvalService:
                 reporter.write(report, cfg.run_dir)
 
             serialized_report = {
+                "config_name": report.config_name,
+                "generated_at": report.generated_at.isoformat(),
+                "rounds": report.rounds,
                 "class_report": report.class_report,
                 "per_subject_stats": report.per_subject_stats,
+                "per_dataset_stats": report.per_dataset_stats,
                 "issues_by_subject": {
                     k: [
                         {
@@ -486,6 +483,7 @@ class EvalService:
                 if run_id in self.runs:
                     self.runs[run_id]["status"] = "completed"
                     self.runs[run_id]["report"] = serialized_report
+                    self.runs[run_id]["run_dir"] = None if dry_run else cfg.run_dir
 
             if socketio:
                 emit_to_room(
@@ -496,6 +494,7 @@ class EvalService:
                         "run_id": run_id,
                         "report": serialized_report,
                         "case_count": len(records),
+                        "run_dir": None if dry_run else cfg.run_dir,
                     },
                 )
 
@@ -503,6 +502,7 @@ class EvalService:
             with self.lock:
                 if run_id in self.runs:
                     self.runs[run_id]["status"] = "stopped"
+                    self.runs[run_id]["error"] = "Run stopped by user"
             if socketio:
                 emit_to_room(
                     socketio,

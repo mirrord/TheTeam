@@ -43,21 +43,33 @@ def register_grader(type_name: str, factory: GraderFactory) -> None:
 def _ensure_builtins_registered() -> None:
     if GraderRegistry:
         return
+    from .capabilities import (
+        ContextRecallGrader,
+        InstructionConstraintsGrader,
+        ToolSelectionGrader,
+    )
     from .composite import CompositeGrader
     from .exact_match import ExactMatchGrader
     from .letter_match import LetterMatchGrader
     from .llm_judge import OllamaJudge
     from .memory_recall import MemoryRecallGrader
+    from .numeric_match import NumericMatchGrader
     from .regex_match import RegexMatchGrader
     from .tool_trace import ToolTraceGrader
 
     GraderRegistry["letter_match"] = lambda s: LetterMatchGrader(s.config)
     GraderRegistry["exact_match"] = lambda s: ExactMatchGrader(s.config)
+    GraderRegistry["numeric_match"] = lambda s: NumericMatchGrader(s.config)
     GraderRegistry["regex_match"] = lambda s: RegexMatchGrader(s.config)
     GraderRegistry["llm_judge"] = lambda s: OllamaJudge(s.config)
     GraderRegistry["composite"] = lambda s: CompositeGrader(s.config)
     GraderRegistry["tool_trace"] = lambda s: ToolTraceGrader(s.config)
     GraderRegistry["memory_recall"] = lambda s: MemoryRecallGrader(s.config)
+    GraderRegistry["instruction_constraints"] = lambda s: InstructionConstraintsGrader(
+        s.config
+    )
+    GraderRegistry["tool_selection"] = lambda s: ToolSelectionGrader(s.config)
+    GraderRegistry["context_recall"] = lambda s: ContextRecallGrader(s.config)
 
 
 def build_grader(spec: GraderSpec) -> Grader:

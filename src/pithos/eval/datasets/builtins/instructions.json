@@ -1,0 +1,38 @@
+[
+  {
+    "id": "bookends",
+    "category": "word_count",
+    "question": "Write one line of exactly six lowercase words, starting with open and ending with now. Use only a-z letters and spaces.",
+    "correct_answer": {"lines": 1, "words": 6, "lowercase": true, "first": "open", "last": "now"}
+  },
+  {
+    "id": "lines",
+    "category": "format",
+    "question": "Make a three-line list. Begin each line with a hyphen and a space, then one word of A-Z or a-z letters. No other text or blank lines.",
+    "correct_answer": {"lines": 3, "words": 3, "line_prefix": "- "}
+  },
+  {
+    "id": "repeat",
+    "category": "word_count",
+    "question": "Write one line of three lowercase words. Use the whole word echo exactly twice. Use only a-z letters and spaces.",
+    "correct_answer": {"lines": 1, "words": 3, "lowercase": true, "occurrences": {"echo": 2}}
+  },
+  {
+    "id": "caps",
+    "category": "case",
+    "question": "Write exactly three words on one line, ending with the word SKY. Use only uppercase letters A-Z and spaces.",
+    "correct_answer": {"lines": 1, "words": 3, "uppercase": true, "last": "SKY"}
+  },
+  {
+    "id": "acrostic",
+    "category": "format",
+    "question": "Write three lines, one word per line, so their initial letters spell RIM in uppercase from top to bottom. Use only A-Z or a-z letters in each word. No other text.",
+    "correct_answer": {"lines": 3, "words": 3, "initials": "RIM"}
+  },
+  {
+    "id": "omit",
+    "category": "exclusion",
+    "question": "Write one line of exactly three lowercase words. Use red and gold once each, but never use the whole word blue. Use only a-z letters and spaces.",
+    "correct_answer": {"lines": 1, "words": 3, "lowercase": true, "occurrences": {"red": 1, "gold": 1, "blue": 0}}
+  }
+]

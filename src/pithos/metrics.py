@@ -301,6 +301,7 @@ class MetricsCollector:
         self._lock = threading.Lock()
         self._token_usage: dict[str, TokenMetrics] = {}
         self._tool_calls: dict[str, ToolCallMetrics] = {}
+        self._tool_events: Optional[list[dict]] = None
         self._memory = MemoryMetrics()
         self._flowchart_paths: list[FlowchartPathEntry] = []
         self._max_path_entries = max_path_entries
@@ -337,6 +338,11 @@ class MetricsCollector:
                 prompt_tokens, completion_tokens, response_time_ms
             )
 
+    def enable_tool_trace(self) -> None:
+        """Retain ordered outcomes for a short-lived evaluation collector."""
+        with self._lock:
+            self._tool_events = []
+
     def record_tool_call(
         self,
         tool_name: str,
@@ -354,6 +360,12 @@ class MetricsCollector:
             if tool_name not in self._tool_calls:
                 self._tool_calls[tool_name] = ToolCallMetrics()
             self._tool_calls[tool_name].record(success, execution_time_ms)
+            if self._tool_events is not None:
+                self._tool_events.append({
+                    "tool": tool_name,
+                    "success": success,
+                    "execution_time_ms": execution_time_ms,
+                })
 
     def record_memory_retrieve(self, result_count: int) -> None:
         """Record a memory retrieve operation.
@@ -415,11 +427,12 @@ class MetricsCollector:
 
         * ``token_usage`` — ``{model: {...}}`` with tokens and timing.
         * ``tool_calls`` — ``{tool_name: {...}}`` with success rates.
+        * ``tool_events`` — optional ordered outcomes when tracing is enabled.
         * ``memory`` — retrieve hit/miss rates and store counts.
         * ``flowchart_paths`` — list of recorded node steps.
         """
         with self._lock:
-            return {
+            snapshot: dict = {
                 "token_usage": {
                     model: m.to_dict() for model, m in self._token_usage.items()
                 },
@@ -429,12 +442,17 @@ class MetricsCollector:
                 "memory": self._memory.to_dict(),
                 "flowchart_paths": [e.to_dict() for e in self._flowchart_paths],
             }
+            if self._tool_events is not None:
+                snapshot["tool_events"] = [event.copy() for event in self._tool_events]
+            return snapshot
 
     def reset(self) -> None:
         """Clear all accumulated metrics."""
         with self._lock:
             self._token_usage.clear()
             self._tool_calls.clear()
+            if self._tool_events is not None:
+                self._tool_events.clear()
             self._memory = MemoryMetrics()
             self._flowchart_paths.clear()
 

@@ -146,8 +146,8 @@
         "index": 12,
         "category": "Spatial",
         "question": "Four children - Alex, Bella, Charlie, and Dana - are sitting around a picnic table. Alex is facing Bella. Charlie is sitting to the right of Bella. Who is sitting to the left of Alex?",
-        "human_answer": "Dana",
-        "correct_answer": "'Dana'",
+        "human_answer": "Charlie",
+        "correct_answer": "'Charlie'",
         "multiple_choice": [
             "'Bella'",
             "'Charlie'",

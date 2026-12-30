@@ -74,6 +74,13 @@ def test_list_configs_empty_dir(service: EvalService):
     assert service.list_configs() == []
 
 
+def test_discovery_filters_prices_and_counts_suite(service, config_dir):
+    (config_dir / "model_prices.yaml").write_text("model: {prompt_per_1k: 0}")
+    (config_dir / "suite.yaml").write_text("subjects: {local: {model: qwen}}\nsuite: reasoning")
+    entry, = service.list_configs()
+    assert entry["task_count"] == 3
+
+
 def test_list_configs_missing_dir(tmp_path: Path):
     svc = EvalService(config_dir=str(tmp_path / "nonexistent"))
     assert svc.list_configs() == []
@@ -340,3 +347,27 @@ def test_progress_events_emitted(service: EvalService, results_dir: Path):
     progress_events = [e for e in emitted if e["event"] == "benchmark_progress"]
     assert len(progress_events) >= 1
     assert progress_events[0]["data"]["run_id"] == "run-1"
+
+
+def test_live_report_matches_saved_dataset_and_case_details(service, results_dir, monkeypatch):
+    from pithos.eval import SubjectRun
+
+    def answer(self, case, ctx):
+        return SubjectRun(self.name, case.case_id, case.expected)
+
+    monkeypatch.setattr("pithos.eval.subjects.agent.AgentSubject.run", answer)
+    config = {
+        "name": "quick",
+        "suite": "smoke",
+        "subjects": {"local": {"model": "example"}},
+        "execution": {"rounds": 1, "sample_size": 1},
+        "output": {"base_dir": str(results_dir)},
+    }
+    service.runs["abc"] = {"stop_event": threading.Event(), "completed": 0}
+    service._run_benchmark("abc", config, {}, None, None)
+    status = service.get_run_status("abc")
+    assert status["status"] == "completed"
+    assert status["report"]["config_name"] == "quick"
+    detail = service.get_run(status["run_dir"])
+    assert detail["report"]["per_dataset_stats"] == status["report"]["per_dataset_stats"]
+    assert detail["cases_by_subject"]["local"][0]["dataset"] == "linguistic_basic"

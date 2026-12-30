@@ -94,6 +94,28 @@ def test_load_records_from_run_dir_roundtrip(tmp_path):
     assert len(rehydrated) == 1
     assert rehydrated[0].subject_name == "alpha"
     assert rehydrated[0].grade.score == 100.0
+    assert rehydrated[0].trace.end_to_end_ms == 10
+    assert rehydrated[0].trace.nodes[0].duration_ms == 10
+
+
+def test_dataset_breakdown_weights_datasets_and_groups_repeated_cases(tmp_path):
+    records = [_record("a", "one", 100, i) for i in (1, 2)]
+    records += [_record("a", case, 0, i) for case in ("two", "three") for i in (1, 2)]
+    for record in records:
+        record.metadata["dataset"] = "small" if record.case_id == "one" else "large"
+        record.grade.detail["format_compliant"] = record.case_id != "two"
+    records[-1].error = "TimeoutError: timed out"
+    reporter = Reporter(rounds=2)
+    report = reporter.build_report(records)
+    assert report.class_report["a"]["macro_accuracy"] == 50
+    assert report.class_report["a"]["accuracy_mean"] == 33.33
+    paths = reporter.write(report, str(tmp_path))
+    stats = json.loads((tmp_path / "stats" / "report.json").read_text())
+    large = stats["per_dataset_stats"]["a"]["large"]
+    assert large["case_count"] == 4 and large["unique_cases"] == 2
+    assert large["error_count"] == large["timeout_count"] == 1
+    assert large["format_compliance"] == 0.5
+    assert os.path.isfile(paths["dataset_report_csv"])
 
 
 def test_load_records_from_missing_dir_returns_empty(tmp_path):

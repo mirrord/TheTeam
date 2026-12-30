@@ -39,6 +39,30 @@ def test_extract_tool_calls_flattens_per_tool_aggregates():
     assert out[0]["execution_time_ms"] == 12.5
 
 
+def test_eval_preserves_repeated_tool_events_in_order():
+    from pithos.eval import RunContext, TaskCase
+    from pithos.eval.graders.tool_trace import ToolTraceGrader
+    from pithos.eval.subjects.agent import AgentSubject
+
+    class InstrumentedAgent:
+        def attach_metrics(self, collector):
+            self.collector = collector
+
+        def send(self, prompt):
+            for name in ("read", "search", "read"):
+                self.collector.record_tool_call(name, True, 1.0)
+            return "done"
+
+    subject = AgentSubject("a", {"instance": InstrumentedAgent()})
+    case = TaskCase("c", "tool_use", "search")
+    result = subject.run(case, RunContext())
+    ctx = RunContext(extras={"trace": result.trace})
+    grader = ToolTraceGrader({"ordered": True})
+    assert grader.grade("", ["read", "search", "read"], ctx=ctx).passed
+    assert not grader.grade("", ["read", "read", "search"], ctx=ctx).passed
+    assert result.metrics.get_snapshot()["tool_calls"]["read"]["total_calls"] == 2
+
+
 def test_build_eval_trace_from_agent_sums_tokens_and_synthesizes_node():
     collector = MagicMock()
     collector.get_snapshot.return_value = _snapshot(

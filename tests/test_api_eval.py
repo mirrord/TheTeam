@@ -27,6 +27,55 @@ def client(make_app, mock_service, monkeypatch):
     yield app.test_client(), mock_service
 
 
+def test_dataset_listing_and_preview_are_offline(client, monkeypatch, tmp_path):
+    from pithos.eval.datasets import catalog
+
+    c, _ = client
+    cache = tmp_path / "data.jsonl"
+    cache.write_text('{"question":"first"}\n{"question":"second"}\n')
+    requests = []
+
+    def ensure(name, *, offline):
+        requests.append((name, offline))
+        if name != "mmlu":
+            raise FileNotFoundError(name)
+        return cache
+
+    monkeypatch.setattr(catalog, "ensure_dataset", ensure)
+    data = c.get("/api/v1/eval/datasets").get_json()
+    datasets = {row["name"]: row for row in data["datasets"]}
+    assert datasets["mmlu"]["installed"] is True
+    assert datasets["gsm8k"]["installed"] is False
+    assert set(data["suites"]["reasoning"]) == set(catalog.CATALOG)
+    assert data["suites"]["mmlu"] == ["mmlu"]
+    assert "smoke" in data["suites"]
+    preview = c.get("/api/v1/eval/datasets/mmlu/preview?limit=1")
+    assert preview.get_json()["rows"] == [{"question": "first"}]
+    assert c.get("/api/v1/eval/datasets/gsm8k/preview").status_code == 409
+    assert all(offline for _, offline in requests)
+
+
+def test_install_only_accepts_catalog_names_and_surfaces_failures(client, monkeypatch):
+    from pithos.eval.datasets import catalog
+
+    c, _ = client
+    install = MagicMock()
+    monkeypatch.setattr(catalog, "ensure_dataset", install)
+    url = "/api/v1/eval/datasets"
+    assert c.post(f"{url}/unknown/install").status_code == 404
+    assert c.get(f"{url}/unknown/preview").status_code == 404
+    for limit in ("0", "21", "x"):
+        assert c.get(f"{url}/mmlu/preview?limit={limit}").status_code == 400
+    install.assert_not_called()
+    result = c.post(f"{url}/arc-challenge/install")
+    assert result.get_json()["dataset"]["installed"] is True
+    install.assert_called_once_with("arc-challenge", offline=False)
+    install.side_effect = RuntimeError("download failed")
+    result = c.post(f"{url}/mmlu/install")
+    assert result.status_code == 502
+    assert "download failed" in result.get_json()["error"]
+
+
 # ---------------------------------------------------------------------------
 # GET /configs
 # ---------------------------------------------------------------------------

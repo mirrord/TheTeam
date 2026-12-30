@@ -141,3 +141,14 @@ def test_eval_config_from_dict_empty():
     assert cfg.subjects == {}
     assert cfg.tasks == {}
     assert cfg.analyzers == []
+
+
+def test_suite_expansion_preserves_explicit_tasks():
+    cfg = EvalConfig.from_dict({
+        "suite": ["mmlu", "gsm8k"],
+        "tasks": {"existing": {"type": "free_form", "dataset": {"path": "data.json"}}},
+        "execution": {"seed": 42, "sample_size": 5},
+    })
+    assert list(cfg.tasks) == ["existing", "mmlu", "gsm8k"]
+    assert cfg.tasks["gsm8k"].grader.type == "numeric_match"
+    assert cfg.execution.seed == 42 and cfg.execution.sample_size == 5

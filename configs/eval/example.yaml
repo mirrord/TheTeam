@@ -1,0 +1,18 @@
+name: example
+subjects:
+  qwen:
+    type: agent
+    provider: llamacpp
+    base_url: http://127.0.0.1:8080
+    model: Qwen3.8-27B-UD-Q3_K_XL
+    temperature: 0
+
+suite: smoke
+execution:
+  rounds: 1
+  sample_size: 3
+  seed: 42
+  timeout: 300
+  isolate_cases: true
+output:
+  base_dir: ./results

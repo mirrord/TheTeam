@@ -36,7 +36,7 @@ def _trace_with_tools(*tool_names: str) -> EvalTrace:
         step=0,
         node_id="root",
         node_type="agent",
-        tool_calls=[{"tool": t, "total_calls": 1} for t in tool_names],
+        tool_calls=[{"tool": t} for t in tool_names],
     )
     return EvalTrace(subject_name="s", case_id="c", nodes=[node])
 
@@ -101,12 +101,75 @@ def test_tool_trace_grader_no_expectation_no_calls_passes():
     assert res.score == 100.0
 
 
+def test_no_tool_requirement_needs_evidence():
+    grader = ToolTraceGrader({"penalize_extras": True})
+    result = grader.grade("", {"tools": []}, ctx=RunContext())
+    assert not result.passed and result.score == 0
+    assert "trace" in result.detail["error"]
+
+
 def test_tool_trace_grader_penalize_extras():
     g = ToolTraceGrader({"penalize_extras": True})
     ctx = RunContext(extras={"trace": _trace_with_tools("read_file", "junk", "junk2")})
     res = g.grade("", {"tools": ["read_file"]}, ctx=ctx)
     # full match (100) minus 25 per extra (2 extras) = 50
     assert res.score == 50.0
+
+
+def test_tool_trace_no_tool_case_penalizes_even_failed_attempts():
+    ds = build_dataset({"type": "tool_use", "builtin": "tool_use_basic"})
+    case = next(c for c in ds.cases() if c.metadata["category"] == "no_tool")
+    trace = _trace_with_tools("junk")
+    trace.nodes[0].tool_calls[0].update(successes=0, failures=1, total_calls=1)
+    ctx = RunContext(extras={"trace": trace})
+    result = ToolTraceGrader().grade("", case.expected, case=case, ctx=ctx)
+    assert not result.passed and result.score == 0
+    assert result.detail["unexpected"] == ["junk"]
+
+
+def test_tool_trace_uses_success_counts_and_ignores_zero_calls():
+    trace = _trace_with_tools()
+    trace.nodes[0].tool_calls = [
+        {"tool": "a", "successes": 0, "failures": 1, "total_calls": 1},
+        {"tool": "b", "successes": 1, "failures": 1, "total_calls": 2},
+        {"tool": "c", "total_calls": 0},
+    ]
+    ctx = RunContext(extras={"trace": trace})
+    result = ToolTraceGrader().grade("", ["a", "b"], ctx=ctx)
+    assert result.score == 50 and result.detail["missing"] == ["a"]
+    assert result.detail["unexpected"] == []
+    assert result.detail["failures"] == {"a": 1, "b": 1}
+
+
+def test_tool_trace_aggregate_summary_does_not_establish_order():
+    trace = _trace_with_tools("a", "b")
+    for call in trace.nodes[0].tool_calls:
+        call.update(successes=1, failures=0, total_calls=1)
+    ctx = RunContext(extras={"trace": trace})
+    result = ToolTraceGrader({"ordered": True}).grade("", ["a", "b"], ctx=ctx)
+    assert not result.passed and result.detail["order_available"] is False
+
+
+def test_tool_trace_distinguishes_event_failures_from_counts_only():
+    trace = _trace_with_tools()
+    trace.nodes[0].tool_calls = [
+        {"tool": "a", "success": False},
+        {"tool": "b", "total_calls": 1},
+    ]
+    ctx = RunContext(extras={"trace": trace})
+    result = ToolTraceGrader().grade("", ["a", "b"], ctx=ctx)
+    assert result.score == 50 and result.detail["failures"] == {"a": 1}
+
+
+def test_tool_trace_ordered_extra_policy_uses_case_override():
+    case = TaskCase("c", "tool_use", "", metadata={"penalize_extras": True})
+    ctx = RunContext(extras={"trace": _trace_with_tools("a", "b", "b")})
+    grader = ToolTraceGrader({"ordered": True})
+    result = grader.grade("", ["a", "b"], case=case, ctx=ctx)
+    assert not result.passed and result.detail["unexpected"] == ["b"]
+    case.metadata["penalize_extras"] = False
+    grader = ToolTraceGrader({"ordered": True, "penalize_extras": True})
+    assert grader.grade("", ["a", "b"], case=case, ctx=ctx).passed
 
 
 # ---------------------------------------------------------------------------

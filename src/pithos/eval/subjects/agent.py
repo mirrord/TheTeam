@@ -8,6 +8,8 @@ Config keys (from ``EvalConfig.subjects.<name>``):
 * ``model`` *(optional)* — default model identifier.
 * ``provider`` *(optional)* — model provider (``ollama`` (default),
   ``llamacpp`` or ``exl``).
+* ``base_url`` — running llama.cpp server URL (alias ``server_url``).
+* ``backend_options`` — provider-specific request or model options.
 * ``system_prompt`` *(optional)* — system prompt override.
 * ``temperature`` *(optional)* — sampling temperature override.
 """
@@ -23,10 +25,6 @@ from .base import Subject
 
 class AgentSubject(Subject):
     """Single-agent subject under test."""
-
-    def __init__(self, name: str, config: Optional[dict] = None) -> None:
-        super().__init__(name, config)
-        self._agent: Any = None  # lazily constructed
 
     def _build_agent(self) -> Any:
         """Construct or fetch the underlying agent.
@@ -52,6 +50,8 @@ class AgentSubject(Subject):
             agent = build_agent(
                 model=self.config.get("model", "llama3"),
                 provider=self.config.get("provider"),
+                base_url=self.config.get("base_url") or self.config.get("server_url"),
+                backend_options=self.config.get("backend_options"),
                 system_prompt=self.config.get("system_prompt") or "",
                 temperature=self.config.get("temperature", 0.0),
             )
@@ -60,24 +60,23 @@ class AgentSubject(Subject):
     def run(self, case: TaskCase, ctx: RunContext) -> SubjectRun:
         from pithos.metrics import MetricsCollector
 
-        if self._agent is None:
-            self._agent = self._build_agent()
-        agent = self._agent
-
+        agent = self._runtime(ctx, self._build_agent)
         collector = MetricsCollector()
-        agent.attach_metrics(collector)
 
         started = self._now()
         error: Optional[str] = None
         output = ""
         try:
-            for setup in case.setup_prompts:
-                # Setup turns prime the agent (memory / history) but are
-                # not graded; we still let metrics accumulate so the
-                # trace reflects the full conversation cost.
-                agent.send(setup)
-            output = agent.send(case.prompt)
-        except Exception as exc:  # pragma: no cover - exercised via runner tests
+            with self._prepare_agents(
+                [agent],
+                collector,
+                ctx,
+                injected=self.config.get("instance") is not None,
+            ):
+                for setup in case.setup_prompts:
+                    agent.send(setup)
+                output = agent.send(case.prompt)
+        except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
         ended = self._now()
 
@@ -89,6 +88,7 @@ class AgentSubject(Subject):
             ended_at=ended,
             output=output,
         )
+        trace.completed = error is None
 
         return SubjectRun(
             subject_name=self.name,

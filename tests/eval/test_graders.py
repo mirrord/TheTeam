@@ -2,6 +2,8 @@
 
 from unittest.mock import MagicMock
 
+import pytest
+
 from pithos.eval import GraderSpec, TaskCase
 from pithos.eval.graders import (
     CompositeGrader,
@@ -50,6 +52,7 @@ def test_letter_match_pass():
     assert r.passed is True
     assert r.score == 100.0
     assert r.detail["extracted_letter"] == "B"
+    assert r.detail["format_compliant"] is True
 
 
 def test_letter_match_fail_wrong_letter():
@@ -57,6 +60,7 @@ def test_letter_match_fail_wrong_letter():
     r = g.grade('{"ANSWER": "C"}', "B")
     assert r.passed is False
     assert r.score == 0.0
+    assert r.detail["format_compliant"] is True
 
 
 def test_letter_match_fail_no_json():
@@ -64,6 +68,51 @@ def test_letter_match_fail_no_json():
     r = g.grade("garbage", "B")
     assert r.passed is False
     assert r.detail["extracted_letter"] == ""
+    assert r.detail["format_compliant"] is False
+
+
+def test_letter_match_uses_case_options_and_accepts_only_unambiguous_plain_letter():
+    grader = LetterMatchGrader()
+    case = TaskCase("q", "multiple_choice", "Q", metadata={"choices": list("12345")})
+    assert grader.grade('{"ANSWER":"E"}', "E", case=case).passed
+    result = grader.grade(" e\n", "E", case=case)
+    assert result.passed and result.detail["format_compliant"] is False
+    for output in ("A or E", "I think E", "E\nB", '{"ANSWER":"F"}'):
+        result = grader.grade(output, "E", case=case)
+        assert not result.passed and result.detail["format_compliant"] is False
+
+
+@pytest.mark.parametrize(
+    "output,expected",
+    [
+        ("First 34, then 12.\n#### -1,234.00", "-1234"),
+        ("42", "42.0"),
+        ("First 10 + 1.\nFinal answer: 11.", "11"),
+        ("#### 1\n#### 2", "2"),
+        ("#### 0.05", "0.0500"),
+    ],
+)
+def test_numeric_match_grades_only_final_answer(output, expected):
+    grader = build_grader(GraderSpec(type="numeric_match"))
+    result = grader.grade(output, expected)
+    assert result.passed and result.score == 100.0
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        "42 was the starting count. #### 2",
+        "I started with 42",
+        "10 + 32 = 42",
+        "#### 42 or 43",
+        "#### 4,2",
+        "#### 42.000000000000000001",
+        "",
+    ],
+)
+def test_numeric_match_rejects_intermediate_or_ambiguous_numbers(output):
+    result = build_grader(GraderSpec(type="numeric_match")).grade(output, "42")
+    assert not result.passed and result.score == 0.0
 
 
 # --------------------------------------------------------------------------
@@ -208,7 +257,5 @@ def test_build_grader_dispatches_known_types():
 
 
 def test_build_grader_rejects_unknown():
-    import pytest
-
     with pytest.raises(ValueError, match="Unknown grader type"):
         build_grader(GraderSpec(type="nope"))

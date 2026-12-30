@@ -19,6 +19,11 @@ The **Development** tab opens the existing editor, chat, agent configuration,
 databases, and benchmarks. Existing links (such as `/flowcharts` and `/chat`)
 continue to work.
 
+**Development → Benchmarks → New Benchmark → Quick Run** runs llama.cpp or
+Ollama without writing a config. Install and preview cached datasets, choose
+a seeded sample or local capability suite, then compare per-dataset results
+and export CSV. See [Evaluating agents and workflows](EVALUATION.md#webgui).
+
 The included apps are:
 
 | App | Input | Result |

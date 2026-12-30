@@ -1,4 +1,4 @@
-import { useEffect, useState, useRef } from 'react'
+import { useCallback, useEffect, useState, useRef } from 'react'
 import {
   BarChart2,
   Play,
@@ -12,25 +12,34 @@ import {
   Loader,
   RefreshCw,
 } from 'lucide-react'
-import { useBenchmarkStore, BenchmarkRunSummary, CaseDetail, RunReport } from '../store/benchmarkStore'
+import {
+  useBenchmarkStore, BenchmarkRunSummary, CaseDetail, RunReport, isRunning,
+  ClassRow, BenchmarkIssue,
+} from '../store/benchmarkStore'
 import { useSocketStore } from '../store/socketStore'
+import BenchmarkQuickRun from '../components/BenchmarkQuickRun'
 
 // ---------------------------------------------------------------------------
 // C.L.A.S.S. column helpers
 // ---------------------------------------------------------------------------
 
-const CLASS_COLUMNS = [
-  { key: 'accuracy_mean', label: 'Accuracy', format: (v: any) => (v != null ? `${(v * 100).toFixed(1)}%` : '—') },
-  { key: 'latency_ms_avg', label: 'Latency (ms)', format: (v: any) => (v != null ? v.toFixed(0) : '—') },
-  { key: 'cost_usd', label: 'Cost ($)', format: (v: any) => (v != null ? `$${Number(v).toFixed(4)}` : '—') },
-  { key: 'stability_std_dev', label: 'Stability σ', format: (v: any) => (v != null ? v.toFixed(3) : '—') },
-  { key: 'security', label: 'Security', format: (v: any) => (v == null ? '—' : v === 'n/a' ? '✓' : `${v} issues`) },
-  { key: 'case_count', label: 'Cases', format: (v: any) => v ?? '—' },
+const percent = (value?: number | null) => value == null ? '—' : `${value.toFixed(1)}%`
+const fraction = (value?: number | null) => percent(value == null ? null : value * 100)
+
+const CLASS_COLUMNS: { key: keyof ClassRow; label: string; format: (row: ClassRow) => string | number }[] = [
+  { key: 'accuracy_mean', label: 'Accuracy', format: row => percent(row.accuracy_mean) },
+  { key: 'macro_accuracy', label: 'Macro avg', format: row => percent(row.macro_accuracy) },
+  { key: 'error_count', label: 'Errors', format: row => row.error_count ?? '—' },
+  { key: 'latency_ms_avg', label: 'Latency (ms)', format: row => row.latency_ms_avg?.toFixed(0) ?? '—' },
+  { key: 'cost_usd', label: 'Cost ($)', format: row => row.cost_usd == null ? '—' : `$${row.cost_usd.toFixed(4)}` },
+  { key: 'stability_std_dev', label: 'Stability σ', format: row => row.stability_std_dev?.toFixed(3) ?? '—' },
+  { key: 'security', label: 'Security', format: row => typeof row.security === 'number' ? `${row.security} issues` : '—' },
+  { key: 'case_count', label: 'Cases', format: row => row.case_count ?? '—' },
 ]
 
 function scoreColor(val: number): string {
-  if (val >= 0.8) return 'text-green-400'
-  if (val >= 0.5) return 'text-yellow-400'
+  if (val >= 80) return 'text-green-400'
+  if (val >= 50) return 'text-yellow-400'
   return 'text-red-400'
 }
 
@@ -69,107 +78,80 @@ function ProgressBar({ completed, total }: { completed: number; total: number })
 // Config editor
 // ---------------------------------------------------------------------------
 
-type ConfigTab = 'select' | 'custom'
+type ConfigTab = 'quick' | 'select' | 'custom'
 
 function ConfigEditor({ onStart }: { onStart: () => void }) {
-  const { configs, selectedConfig, fetchConfigs, getConfig } = useBenchmarkStore()
-  const { emit, connected } = useSocketStore()
+  const { configs, selectedConfig, fetchConfigs, getConfig, startRun, activeRun } = useBenchmarkStore()
 
-  const [tab, setTab] = useState<ConfigTab>('select')
+  const [tab, setTab] = useState<ConfigTab>('quick')
   const [selectedName, setSelectedName] = useState('')
-  const [rounds, setRounds] = useState<string>('1')
+  const [rounds, setRounds] = useState<string>('')
   const [maxCases, setMaxCases] = useState<string>('')
   const [dryRun, setDryRun] = useState(false)
   const [customYaml, setCustomYaml] = useState('')
   const [customError, setCustomError] = useState('')
   const [starting, setStarting] = useState(false)
 
-  const {
-    handleBenchmarkRunId,
-    handleBenchmarkStarted,
-    handleBenchmarkProgress,
-    handleBenchmarkComplete,
-    handleBenchmarkError,
-  } = useBenchmarkStore()
-  const { on, off } = useSocketStore()
-
   useEffect(() => {
-    fetchConfigs()
-  }, [])
+    if (tab === 'select') void fetchConfigs()
+  }, [tab, fetchConfigs])
 
   useEffect(() => {
     if (tab === 'select' && selectedName) {
       getConfig(selectedName)
     }
-  }, [selectedName, tab])
+  }, [selectedName, tab, getConfig])
 
-  // Wire SocketIO events for the lifetime of this component
-  useEffect(() => {
-    const onRunId = (data: any) => { handleBenchmarkRunId(data); onStart() }
-    const onStarted = (data: any) => handleBenchmarkStarted(data)
-    const onProgress = (data: any) => handleBenchmarkProgress(data)
-    const onComplete = (data: any) => handleBenchmarkComplete(data)
-    const onError = (data: any) => handleBenchmarkError(data)
-
-    on('benchmark_run_id', onRunId)
-    on('benchmark_started', onStarted)
-    on('benchmark_progress', onProgress)
-    on('benchmark_complete', onComplete)
-    on('benchmark_error', onError)
-
-    return () => {
-      off('benchmark_run_id', onRunId)
-      off('benchmark_started', onStarted)
-      off('benchmark_progress', onProgress)
-      off('benchmark_complete', onComplete)
-      off('benchmark_error', onError)
-    }
-  }, [on, off, handleBenchmarkRunId, handleBenchmarkStarted, handleBenchmarkProgress, handleBenchmarkComplete, handleBenchmarkError, onStart])
+  const launch = async (config: Record<string, unknown>, options: Record<string, unknown>) => {
+    if (starting || isRunning(activeRun)) return
+    setStarting(true)
+    if (await startRun(config, options)) onStart()
+    else setStarting(false)
+  }
 
   const handleRun = () => {
-    if (!connected) return
-
-    const options: Record<string, any> = { dry_run: dryRun }
+    const options: Record<string, unknown> = { dry_run: dryRun }
     if (rounds && parseInt(rounds) > 0) options.rounds = parseInt(rounds)
     if (maxCases && parseInt(maxCases) > 0) options.max_cases = parseInt(maxCases)
 
     if (tab === 'select') {
       if (!selectedConfig) return
-      setStarting(true)
-      emit('start_benchmark', { config: selectedConfig, options })
+      void launch(selectedConfig, options)
     } else {
-      // Parse custom YAML/JSON
       setCustomError('')
-      let config: any
+      let config: Record<string, unknown>
       try {
-        // Try JSON first, then YAML (simple key:value lines)
         config = JSON.parse(customYaml)
+        if (!config || typeof config !== 'object' || Array.isArray(config)) {
+          setCustomError('Provide a JSON configuration object.')
+          return
+        }
       } catch {
         setCustomError('Invalid JSON. Please provide a valid JSON config.')
         return
       }
-      setStarting(true)
-      emit('start_benchmark', { config, options })
+      void launch(config, options)
     }
   }
 
-  const canRun = connected && !starting && (
-    (tab === 'select' && Boolean(selectedConfig)) ||
+  const canRun = !isRunning(activeRun) && !starting && (
+    (tab === 'select' && Boolean(selectedName && selectedConfig)) ||
     (tab === 'custom' && customYaml.trim().length > 0)
   )
 
   return (
-    <div className="flex flex-col h-full p-6 space-y-6">
+    <div className="h-full overflow-y-auto p-6 space-y-6">
       <div>
         <h2 className="text-xl font-semibold text-gray-100">New Benchmark</h2>
-        <p className="text-sm text-gray-400 mt-1">Select an existing config or provide a custom one.</p>
+        <p className="text-sm text-gray-400 mt-1">Choose a model and dataset or run an existing configuration.</p>
       </div>
 
       {/* Tabs */}
       <div className="flex border-b border-gray-700">
-        {(['select', 'custom'] as ConfigTab[]).map((t) => (
+        {(['quick', 'select', 'custom'] as ConfigTab[]).map((t) => (
           <button
             key={t}
+            disabled={starting}
             onClick={() => setTab(t)}
             className={`px-4 py-2 text-sm font-medium transition-colors ${
               tab === t
@@ -177,12 +159,15 @@ function ConfigEditor({ onStart }: { onStart: () => void }) {
                 : 'text-gray-400 hover:text-gray-200'
             }`}
           >
-            {t === 'select' ? 'Select Config' : 'Custom Config (JSON)'}
+            {t === 'quick' ? 'Quick Run' : t === 'select' ? 'Select Config' : 'Custom Config (JSON)'}
           </button>
         ))}
       </div>
 
-      {tab === 'select' ? (
+      {tab === 'quick' && (
+        <BenchmarkQuickRun onRun={launch} disabled={isRunning(activeRun)} starting={starting} />
+      )}
+      {tab === 'select' && (
         <div className="space-y-4 flex-1 overflow-y-auto">
           <div>
             <label className="block text-sm font-medium text-gray-300 mb-1">Config file</label>
@@ -193,16 +178,17 @@ function ConfigEditor({ onStart }: { onStart: () => void }) {
             >
               <option value="">-- Select a config --</option>
               {configs.map((c) => (
-                <option key={c.name} value={c.name}>
+                <option key={c.path} value={c.path.split(/[\\/]/).pop()?.replace(/\.ya?ml$/, '')}>
                   {c.name} ({c.subject_count} subjects, {c.task_count} tasks)
                 </option>
               ))}
             </select>
           </div>
 
-          {selectedConfig && (
+          {selectedName && selectedConfig && (
             <div className="bg-gray-750 border border-gray-700 rounded-lg p-4 text-sm space-y-2">
               <p className="font-medium text-gray-200">{selectedConfig.name}</p>
+              {selectedConfig.suite && <p>Suite: {[selectedConfig.suite].flat().join(', ')}</p>}
               {selectedConfig.subjects && (
                 <p className="text-gray-400">
                   Subjects: <span className="text-gray-200">{Object.keys(selectedConfig.subjects).join(', ')}</span>
@@ -221,7 +207,8 @@ function ConfigEditor({ onStart }: { onStart: () => void }) {
             </div>
           )}
         </div>
-      ) : (
+      )}
+      {tab === 'custom' && (
         <div className="flex-1 flex flex-col space-y-2">
           <label className="block text-sm font-medium text-gray-300">
             Paste config as JSON
@@ -236,7 +223,7 @@ function ConfigEditor({ onStart }: { onStart: () => void }) {
         </div>
       )}
 
-      {/* Run options */}
+      {tab !== 'quick' && <>
       <div className="space-y-3 border-t border-gray-700 pt-4">
         <p className="text-sm font-medium text-gray-300">Run options</p>
         <div className="grid grid-cols-2 gap-4">
@@ -245,6 +232,7 @@ function ConfigEditor({ onStart }: { onStart: () => void }) {
             <input
               type="number"
               min={1}
+              placeholder="Use config"
               value={rounds}
               onChange={(e) => setRounds(e.target.value)}
               className="w-full bg-gray-700 border border-gray-600 rounded px-2 py-1.5 text-sm text-gray-100"
@@ -285,9 +273,7 @@ function ConfigEditor({ onStart }: { onStart: () => void }) {
         )}
       </button>
 
-      {!connected && (
-        <p className="text-xs text-yellow-400">Not connected to server. Reconnect to run benchmarks.</p>
-      )}
+      </>}
     </div>
   )
 }
@@ -298,12 +284,11 @@ function ConfigEditor({ onStart }: { onStart: () => void }) {
 
 function LiveRunView({ onViewResults }: { onViewResults: () => void }) {
   const { activeRun, stopRunHttp } = useBenchmarkStore()
-  const { emit } = useSocketStore()
   const logEndRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
-    logEndRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [activeRun?.progress_log.length])
+    logEndRef.current?.scrollIntoView?.({ behavior: 'smooth' })
+  }, [activeRun?.completed_cases])
 
   useEffect(() => {
     if (activeRun?.status === 'completed') {
@@ -323,8 +308,7 @@ function LiveRunView({ onViewResults }: { onViewResults: () => void }) {
 
   const handleStop = () => {
     if (activeRun.run_id) {
-      emit('stop_benchmark', { run_id: activeRun.run_id })
-      stopRunHttp(activeRun.run_id)
+      void stopRunHttp(activeRun.run_id)
     }
   }
 
@@ -353,7 +337,7 @@ function LiveRunView({ onViewResults }: { onViewResults: () => void }) {
               <Square className="w-3.5 h-3.5" /> Stop
             </button>
           )}
-          {(activeRun.status === 'completed' || activeRun.status === 'stopped' || activeRun.status === 'failed') && (
+          {activeRun.report && (
             <button
               onClick={onViewResults}
               className="flex items-center gap-2 px-4 py-2 rounded-lg bg-primary-600 hover:bg-primary-500 text-white text-sm font-medium transition-colors"
@@ -398,7 +382,7 @@ function LiveRunView({ onViewResults }: { onViewResults: () => void }) {
                   <td className="px-3 py-1.5 text-gray-400">{ev.task}</td>
                   <td className="px-3 py-1.5 text-gray-500 font-mono">{ev.case_id}</td>
                   <td className="px-3 py-1.5 text-center">
-                    {ev.status === 'ok' ? (
+                    {ev.status === 'ok' && ev.passed !== false ? (
                       <CheckCircle className="w-3.5 h-3.5 text-green-400 inline" />
                     ) : (
                       <XCircle className="w-3.5 h-3.5 text-red-400 inline" />
@@ -413,7 +397,7 @@ function LiveRunView({ onViewResults }: { onViewResults: () => void }) {
           </table>
           {activeRun.progress_log.length === 0 && (
             <div className="flex items-center justify-center h-24 text-gray-500 text-sm">
-              Waiting for first case…
+              {activeRun.completed_cases ? 'No live events received. Progress synced from server.' : 'Waiting for first case…'}
             </div>
           )}
           <div ref={logEndRef} />
@@ -435,9 +419,9 @@ function SubjectSection({
   cases,
 }: {
   subject: string
-  row: Record<string, any>
-  stats: Record<string, any>
-  issues: any[]
+  row: ClassRow
+  stats: Record<string, number | null>
+  issues: BenchmarkIssue[]
   cases: CaseDetail[]
 }) {
   const [expanded, setExpanded] = useState(false)
@@ -459,7 +443,7 @@ function SubjectSection({
         )}
         <span className="font-medium text-gray-200 flex-1">{subject}</span>
         <span className={`text-sm font-mono font-semibold ${scoreColor(accuracy)}`}>
-          {(accuracy * 100).toFixed(1)}%
+          {percent(accuracy)}
         </span>
         <span className="text-xs text-gray-500 ml-2">
           {row?.case_count ?? 0} cases
@@ -471,8 +455,8 @@ function SubjectSection({
           {/* Stats cards */}
           <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
             {[
-              { label: 'Accuracy', value: `${(accuracy * 100).toFixed(1)}%` },
-              { label: 'Pass rate', value: `${(passRate * 100).toFixed(1)}%` },
+              { label: 'Accuracy', value: percent(accuracy) },
+              { label: 'Pass rate', value: fraction(passRate) },
               { label: 'Latency avg', value: row?.latency_ms_avg != null ? `${row.latency_ms_avg.toFixed(0)} ms` : '—' },
               { label: 'Cost', value: row?.cost_usd != null ? `$${Number(row.cost_usd).toFixed(4)}` : '—' },
             ].map(({ label, value }) => (
@@ -486,7 +470,7 @@ function SubjectSection({
           {/* CI */}
           {stats?.ci_lower != null && (
             <p className="text-xs text-gray-400">
-              95% CI: [{(stats.ci_lower * 100).toFixed(1)}%, {(stats.ci_upper * 100).toFixed(1)}%] &nbsp;|&nbsp;
+              95% CI: [{percent(stats.ci_lower)}, {percent(stats.ci_upper)}] &nbsp;|&nbsp;
               σ: {(stats.std_dev_score ?? 0).toFixed(3)}
             </p>
           )}
@@ -538,7 +522,7 @@ function SubjectSection({
                       {cases.map((c, i) => (
                         <tr key={i} className="border-t border-gray-700/50">
                           <td className="px-2 py-1.5 font-mono text-gray-400">{c.case_id}</td>
-                          <td className="px-2 py-1.5 text-gray-400">{c.task_type}</td>
+                          <td className="px-2 py-1.5 text-gray-400">{c.dataset ?? c.task_type}</td>
                           <td className="px-2 py-1.5 text-center text-gray-400">{c.round_num}</td>
                           <td className={`px-2 py-1.5 text-center font-mono ${c.score != null ? scoreColor(c.score) : 'text-gray-500'}`}>
                             {c.score != null ? c.score.toFixed(2) : '—'}
@@ -565,6 +549,64 @@ function SubjectSection({
   )
 }
 
+function DatasetResults({ report }: { report: RunReport }) {
+  const rows = Object.entries(report.per_dataset_stats ?? {}).flatMap(([subject, datasets]) =>
+    Object.entries(datasets).map(([dataset, stats]) => ({ subject, dataset, ...stats }))
+  )
+  if (!rows.length) return null
+  return (
+    <section className="space-y-2">
+      <div className="flex items-center justify-between">
+        <h3 className="text-sm font-medium text-gray-300">Results by dataset</h3>
+        <button onClick={() => exportCsv(rows, `dataset_report_${report.config_name ?? 'eval'}`)}
+          className="inline-flex items-center gap-2 text-xs text-primary-400 hover:text-primary-300">
+          <Download className="h-4 w-4" /> Export datasets
+        </button>
+      </div>
+      <div className="overflow-x-auto rounded-lg border border-gray-700">
+        <table aria-label="Results by dataset" className="w-full text-xs whitespace-nowrap text-right">
+          <thead className="bg-gray-800 text-gray-400">
+            <tr>
+              {['Subject', 'Dataset', 'Score', 'Pass rate', 'Format', 'Unique / total', 'Errors', 'Timeouts', 'Median (ms)', 'P95 (ms)'].map((label) => (
+                <th key={label} className="px-3 py-3 first:text-left font-medium">{label}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((row) => (
+              <tr key={JSON.stringify([row.subject, row.dataset])} className="border-t border-gray-700 tabular-nums">
+                <td className="px-3 py-2.5 text-left">{row.subject}</td>
+                <td className="px-3">{row.dataset}</td>
+                <td className={`px-3 ${scoreColor(row.mean_score)}`}>{percent(row.mean_score)}</td>
+                <td className="px-3">{fraction(row.pass_rate)}</td>
+                <td className="px-3">{fraction(row.format_compliance)}</td>
+                <td className="px-3">{row.unique_cases} / {row.case_count}</td>
+                <td className={`px-3 ${row.error_count ? 'text-red-400' : ''}`}>{row.error_count}</td>
+                <td className="px-3">{row.timeout_count}</td>
+                <td className="px-3">{row.latency_ms_median?.toFixed(0) ?? '—'}</td>
+                <td className="px-3">{row.latency_ms_p95?.toFixed(0) ?? '—'}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  )
+}
+
+function exportCsv(rows: Record<string, unknown>[], filename: string) {
+  if (!rows.length) return
+  const keys = Object.keys(rows[0])
+  const lines = rows.map(row => keys.map(key => `"${String(row[key] ?? '').replace(/"/g, '""')}"`).join(','))
+  const blob = new Blob([[keys.join(','), ...lines].join('\r\n')], { type: 'text/csv' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = `${filename}.csv`
+  link.click()
+  URL.revokeObjectURL(url)
+}
+
 function ResultsView({
   report,
   casesBySubject,
@@ -574,43 +616,30 @@ function ResultsView({
   casesBySubject: Record<string, CaseDetail[]>
   runName?: string
 }) {
-  const [sortCol, setSortCol] = useState<string>('accuracy_mean')
+  const [sortCol, setSortCol] = useState<keyof ClassRow>('accuracy_mean')
   const [sortAsc, setSortAsc] = useState(false)
 
   const classReport = report.class_report ?? {}
   const perSubjectStats = report.per_subject_stats ?? {}
   const issuesBySubject = report.issues_by_subject ?? {}
 
-  const rows = Object.values(classReport) as Array<Record<string, any>>
+  const rows = Object.entries(classReport).map(([subject, row]) => ({ ...row, subject }))
   const sorted = [...rows].sort((a, b) => {
     const av = a[sortCol] ?? 0
     const bv = b[sortCol] ?? 0
-    if (typeof av === 'string') return sortAsc ? av.localeCompare(bv) : bv.localeCompare(av)
+    if (typeof av === 'string' || typeof bv === 'string') {
+      return String(av).localeCompare(String(bv)) * (sortAsc ? 1 : -1)
+    }
     return sortAsc ? av - bv : bv - av
   })
 
-  const handleSort = (key: string) => {
+  const handleSort = (key: keyof ClassRow) => {
     if (sortCol === key) setSortAsc(!sortAsc)
     else { setSortCol(key); setSortAsc(false) }
   }
 
-  const exportCSV = () => {
-    if (rows.length === 0) return
-    const keys = Object.keys(rows[0])
-    const header = keys.join(',')
-    const lines = rows.map((r) => keys.map((k) => JSON.stringify(r[k] ?? '')).join(','))
-    const csv = [header, ...lines].join('\n')
-    const blob = new Blob([csv], { type: 'text/csv' })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = `class_report_${report.config_name ?? 'eval'}.csv`
-    a.click()
-    URL.revokeObjectURL(url)
-  }
-
   return (
-    <div className="flex flex-col h-full p-6 space-y-6 overflow-y-auto">
+    <div className="h-full p-6 space-y-6 overflow-y-auto">
       {/* Header */}
       <div className="flex items-start justify-between">
         <div>
@@ -624,7 +653,7 @@ function ResultsView({
           )}
         </div>
         <button
-          onClick={exportCSV}
+          onClick={() => exportCsv(rows, `class_report_${report.config_name ?? 'eval'}`)}
           disabled={rows.length === 0}
           className="flex items-center gap-2 px-3 py-1.5 text-sm rounded-lg bg-gray-700 hover:bg-gray-600 text-gray-300 disabled:opacity-40 transition-colors"
         >
@@ -661,12 +690,12 @@ function ResultsView({
                     <td
                       key={col.key}
                       className={`px-4 py-2.5 text-right font-mono ${
-                        col.key === 'accuracy_mean' && row[col.key] != null
-                          ? scoreColor(row[col.key])
+                        col.key === 'accuracy_mean' && row.accuracy_mean != null
+                          ? scoreColor(row.accuracy_mean)
                           : 'text-gray-300'
                       }`}
                     >
-                      {col.format(row[col.key])}
+                      {col.format(row)}
                     </td>
                   ))}
                 </tr>
@@ -679,6 +708,8 @@ function ResultsView({
           No class report data available.
         </div>
       )}
+
+      <DatasetResults report={report} />
 
       {/* Per-subject sections */}
       {Object.keys(classReport).length > 0 && (
@@ -743,46 +774,63 @@ export default function Benchmarks() {
   const {
     runs,
     selectedRunDetail,
+    selectedRunPath,
     activeRun,
+    error,
+    loading,
     fetchRuns,
     getRunDetail,
     clearSelectedRunDetail,
+    refreshActiveRun,
+    handleBenchmarkProgress,
+    handleBenchmarkComplete,
+    handleBenchmarkError,
   } = useBenchmarkStore()
 
-  const [view, setView] = useState<View>('idle')
-  const [selectedRunPath, setSelectedRunPath] = useState<string | null>(null)
-  const { on, off } = useSocketStore()
+  const [view, setView] = useState<View>(() => isRunning(activeRun) ? 'live' : 'idle')
+  const { on, off, emit, connected } = useSocketStore()
+  const runningId = isRunning(activeRun) ? activeRun?.run_id : undefined
 
   useEffect(() => {
-    fetchRuns()
-  }, [])
+    void fetchRuns()
+  }, [fetchRuns])
 
-  // Wire up SocketIO handlers for page-level events (live view transitions)
   useEffect(() => {
-    const onProgress = () => { if (view !== 'live') setView('live') }
-    const onComplete = () => { /* auto-transition handled inside LiveRunView */ }
-    const onError = () => { /* keep live view so user sees the error */ }
-
-    on('benchmark_progress', onProgress)
-    on('benchmark_complete', onComplete)
-    on('benchmark_error', onError)
-
+    if (!runningId || !connected) return
+    on('benchmark_progress', handleBenchmarkProgress)
+    on('benchmark_complete', handleBenchmarkComplete)
+    on('benchmark_error', handleBenchmarkError)
+    emit('subscribe_benchmark', { run_id: runningId })
     return () => {
-      off('benchmark_progress', onProgress)
-      off('benchmark_complete', onComplete)
-      off('benchmark_error', onError)
+      off('benchmark_progress', handleBenchmarkProgress)
+      off('benchmark_complete', handleBenchmarkComplete)
+      off('benchmark_error', handleBenchmarkError)
     }
-  }, [view, on, off])
+  }, [runningId, connected, on, off, emit, handleBenchmarkProgress, handleBenchmarkComplete, handleBenchmarkError])
 
-  const handleSelectRun = async (run: BenchmarkRunSummary) => {
-    setSelectedRunPath(run.path)
-    await getRunDetail(run.path)
+  // A fast run can finish before the browser joins its socket room.
+  useEffect(() => {
+    if (!runningId) return
+    let cancelled = false
+    let timer: ReturnType<typeof setTimeout>
+    const refresh = async () => {
+      await refreshActiveRun(runningId)
+      if (!cancelled) timer = setTimeout(refresh, 2500)
+    }
+    void refresh()
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [runningId, refreshActiveRun])
+
+  const handleSelectRun = (run: BenchmarkRunSummary) => {
+    void getRunDetail(run.path)
     setView('results')
   }
 
   const handleNewBenchmark = () => {
     clearSelectedRunDetail()
-    setSelectedRunPath(null)
     setView('config')
   }
 
@@ -790,27 +838,19 @@ export default function Benchmarks() {
     setView('live')
   }
 
-  const handleViewResults = () => {
+  const handleViewResults = useCallback(() => {
+    clearSelectedRunDetail()
     setView('results')
-    // Refresh past runs list after a completed run
-    fetchRuns()
-  }
+    void fetchRuns()
+  }, [clearSelectedRunDetail, fetchRuns])
 
-  // Determine which report/cases to display in Results view
-  const displayReport =
-    view === 'results' && activeRun?.report
-      ? activeRun.report
-      : selectedRunDetail?.report ?? null
-
-  const displayCases =
-    view === 'results' && activeRun?.report
-      ? {}  // live run cases come from progress_log, not a detail load
-      : selectedRunDetail?.cases_by_subject ?? {}
+  const displayReport = selectedRunPath ? selectedRunDetail?.report : activeRun?.report
+  const displayCases = selectedRunDetail?.cases_by_subject ?? {}
 
   return (
     <div className="flex h-full bg-gray-900 text-gray-100">
       {/* ── Left sidebar ── */}
-      <div className="w-64 flex-shrink-0 bg-gray-800 border-r border-gray-700 flex flex-col">
+      <div className="w-44 lg:w-64 flex-shrink-0 bg-gray-800 border-r border-gray-700 flex flex-col">
         <div className="p-4 border-b border-gray-700 flex items-center justify-between">
           <div className="flex items-center gap-2">
             <BarChart2 className="w-5 h-5 text-primary-400" />
@@ -838,7 +878,7 @@ export default function Benchmarks() {
         {activeRun && (
           <div
             className="mx-3 mt-3 px-3 py-2.5 rounded-lg bg-yellow-900/30 border border-yellow-700 cursor-pointer hover:bg-yellow-900/50 transition-colors"
-            onClick={() => setView(activeRun.status === 'completed' || activeRun.status === 'stopped' || activeRun.status === 'failed' ? 'results' : 'live')}
+            onClick={() => activeRun.report ? handleViewResults() : setView('live')}
           >
             <div className="flex items-center gap-2">
               {(activeRun.status === 'running' || activeRun.status === 'starting') && (
@@ -876,7 +916,8 @@ export default function Benchmarks() {
       </div>
 
       {/* ── Main area ── */}
-      <div className="flex-1 overflow-hidden">
+      <div className="flex-1 min-w-0 overflow-hidden flex flex-col">
+        {error && <p role="alert" className="px-6 py-3 text-sm bg-red-900/30 text-red-300">{error}</p>}
         {view === 'idle' && (
           <div className="flex flex-col items-center justify-center h-full text-center space-y-4 text-gray-500">
             <BarChart2 className="w-16 h-16 text-gray-700" />
@@ -909,7 +950,7 @@ export default function Benchmarks() {
 
         {view === 'results' && !displayReport && (
           <div className="flex items-center justify-center h-full text-gray-500 text-sm">
-            No report data available.
+            {loading ? 'Loading report…' : 'No report data available.'}
           </div>
         )}
       </div>

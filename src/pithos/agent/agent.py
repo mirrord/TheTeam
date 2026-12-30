@@ -58,6 +58,8 @@ class Agent(ABC):
         # worst-case runtime so a runaway/looping model cannot hang forever
         # (Ollama streaming has no timeout of its own). ``None`` = unbounded.
         self.generation_timeout: Optional[float] = None
+        # Evaluations must not grade or commit a partial timed-out answer.
+        self.raise_on_generation_timeout = False
         self.contexts: dict[str, AgentContext] = {}
         self.current_context: Optional[str] = None
         # Tool calling support
@@ -546,8 +548,8 @@ class Agent(ABC):
         """Return ``(prompt_tokens, completion_tokens)`` for the final chunk.
 
         Default implementation reads ``usage.prompt_tokens`` /
-        ``usage.completion_tokens`` from a chunk-like object (Ollama
-        format).  Backends with a different shape should override.
+        ``usage.completion_tokens`` from a chunk-like object. Backends
+        with a different shape should override.
         """
         try:
             usage = getattr(last_chunk, "usage", None) if last_chunk else None
@@ -719,12 +721,16 @@ class Agent(ABC):
                 yield token
 
                 # Wall-clock generation cap: stop consuming a runaway/looping
-                # stream so a single call cannot hang indefinitely. Whatever was
-                # produced so far falls through and is committed as the response.
+                # stream. By default commit the partial response for compatibility.
                 if (
                     self.generation_timeout is not None
                     and (_time.monotonic() - _t0) > self.generation_timeout
                 ):
+                    if self.raise_on_generation_timeout:
+                        raise TimeoutError(
+                            f"Generation timeout ({self.generation_timeout}s) "
+                            f"exceeded for model {model_to_use!r}"
+                        )
                     logger.warning(
                         "generation_timeout (%.1fs) exceeded for model '%s'; "
                         "stopping stream after %d chars.",
@@ -809,6 +815,8 @@ class Agent(ABC):
 
         except Exception as exc:
             context.remove_last_message()
+            if self.raise_on_generation_timeout and isinstance(exc, TimeoutError):
+                raise
             wrapped = self._wrap_backend_error(exc)
             if wrapped is exc:
                 raise

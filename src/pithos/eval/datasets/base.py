@@ -62,6 +62,7 @@ def _register_builtins() -> None:
         lambda s: MultipleChoiceDataset(
             path=_path_from_spec(s),
             shuffle_choices=s.get("shuffle_choices", True),
+            seed=s.get("seed", 0),
         ),
     )
     register_dataset_type(
