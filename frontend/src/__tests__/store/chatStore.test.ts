@@ -108,7 +108,7 @@ describe('startStreaming', () => {
     useChatStore.getState().startStreaming('conv-1', 'stream-msg-1')
 
     const { streamingMessages } = useChatStore.getState()
-    expect(streamingMessages['conv-1']).toEqual({ id: 'stream-msg-1', content: '' })
+    expect(streamingMessages['conv-1']).toEqual({ id: 'stream-msg-1', content: '', toolBlocks: [] })
   })
 
   it('sets sending=true and processing=false', () => {
@@ -121,19 +121,19 @@ describe('startStreaming', () => {
 
   it('does not overwrite entries for other conversations', () => {
     useChatStore.setState({
-      streamingMessages: { 'conv-99': { id: 'x', content: 'hi' } },
+      streamingMessages: { 'conv-99': { id: 'x', content: 'hi', toolBlocks: [] } },
     })
     useChatStore.getState().startStreaming('conv-1', 'id-1')
 
     const { streamingMessages } = useChatStore.getState()
-    expect(streamingMessages['conv-99']).toEqual({ id: 'x', content: 'hi' })
+    expect(streamingMessages['conv-99']).toEqual({ id: 'x', content: 'hi', toolBlocks: [] })
   })
 })
 
 describe('appendStreamChunk', () => {
   it('appends a chunk to the in-progress streaming content', () => {
     useChatStore.setState({
-      streamingMessages: { 'conv-1': { id: 'id-1', content: 'Hello' } },
+      streamingMessages: { 'conv-1': { id: 'id-1', content: 'Hello', toolBlocks: [] } },
     })
 
     useChatStore.getState().appendStreamChunk('conv-1', 'id-1', ', World')
@@ -148,7 +148,7 @@ describe('appendStreamChunk', () => {
 
   it('accumulates multiple chunks in order', () => {
     useChatStore.setState({
-      streamingMessages: { 'conv-1': { id: 'id-1', content: '' } },
+      streamingMessages: { 'conv-1': { id: 'id-1', content: '', toolBlocks: [] } },
     })
 
     useChatStore.getState().appendStreamChunk('conv-1', 'id-1', 'A')
@@ -164,7 +164,7 @@ describe('finalizeStreaming', () => {
     const conv = makeConversation({ id: 'conv-1' })
     useChatStore.setState({
       currentConversation: conv,
-      streamingMessages: { 'conv-1': { id: 'stream-id', content: 'streamed content' } },
+      streamingMessages: { 'conv-1': { id: 'stream-id', content: 'streamed content', toolBlocks: [] } },
       sending: true,
     })
 
@@ -182,7 +182,7 @@ describe('finalizeStreaming', () => {
   it('removes the streaming entry even when there is no matching current conversation', () => {
     useChatStore.setState({
       currentConversation: makeConversation({ id: 'other-conv' }),
-      streamingMessages: { 'conv-1': { id: 'id-1', content: '' } },
+      streamingMessages: { 'conv-1': { id: 'id-1', content: '', toolBlocks: [] } },
     })
 
     useChatStore.getState().finalizeStreaming('conv-1', makeMessage())

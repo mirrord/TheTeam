@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react'
-import { EdgeProps, getBezierPath, EdgeLabelRenderer } from 'reactflow'
+import { EdgeProps, getBezierPath, EdgeLabelRenderer, useReactFlow } from 'reactflow'
+import { portKeys, PortData } from '../store/flowchartGraph'
 import { Save } from 'lucide-react'
 
 // Edge type colors
@@ -25,6 +26,8 @@ const CONDITION_TYPES = [
 
 export function CustomEdge({
   id,
+  source,
+  target,
   sourceX,
   sourceY,
   targetX,
@@ -35,7 +38,12 @@ export function CustomEdge({
 }: EdgeProps) {
   const [isHovered, setIsHovered] = useState(false)
   const [isEditing, setIsEditing] = useState(false)
-  const [edgeType, setEdgeType] = useState<string>(data?.type || 'default')
+  const edgeType = data?.type || 'default'
+  const { getNode } = useReactFlow<PortData>()
+  const sourceData = getNode(source)?.data
+  const targetData = getNode(target)?.data
+  const outputKeys = sourceData ? portKeys(sourceData).outputs : []
+  const inputKeys = targetData ? portKeys(targetData).inputs : []
   
   // Edit state
   const [conditionType, setConditionType] = useState(data?.condition?.type || 'AlwaysCondition')
@@ -45,21 +53,15 @@ export function CustomEdge({
   const [outputKey, setOutputKey] = useState(data?.output_key ?? 'default')
   const [inputKey, setInputKey] = useState(data?.input_key ?? 'default')
 
-  // Update edge type and edit state when data changes
   useEffect(() => {
-    const newType = data?.type || 'default'
-    if (newType !== edgeType) {
-      setEdgeType(newType)
-    }
-    
-    // Sync edit state with data
+    if (isEditing) return
     setConditionType(data?.condition?.type || 'AlwaysCondition')
     setPriority(data?.priority ?? 9)
     setLimit(data?.condition?.limit ?? 1)
     setEnabled(data?.condition?.enabled ?? true)
     setOutputKey(data?.output_key ?? 'default')
     setInputKey(data?.input_key ?? 'default')
-  }, [data, edgeType])
+  }, [data, isEditing])
 
   const [edgePath, labelX, labelY] = getBezierPath({
     sourceX,
@@ -86,6 +88,7 @@ export function CustomEdge({
   const handleSave = () => {
     const updatedData = {
       condition: {
+        ...(conditionType === data?.condition?.type ? data.condition : {}),
         type: conditionType,
         enabled,
         ...(conditionType === 'CountCondition' && { limit }),
@@ -95,38 +98,7 @@ export function CustomEdge({
       input_key: inputKey,
     }
     
-    // Update the edge type for visual display
-    const newConditionType = updatedData.condition?.type || 'AlwaysCondition'
-    let newEdgeType = 'default'
-    
-    switch (newConditionType) {
-      case 'RegexCondition':
-      case 'ContextCondition':
-      case 'CustomCondition':
-        newEdgeType = 'conditional'
-        break
-      case 'CountCondition':
-      case 'LoopCondition':
-        newEdgeType = 'loop'
-        break
-      case 'ErrorCondition':
-        newEdgeType = 'error'
-        break
-      case 'SuccessCondition':
-        newEdgeType = 'success'
-        break
-      case 'AlwaysCondition':
-      default:
-        newEdgeType = 'default'
-        break
-    }
-    
-    setEdgeType(newEdgeType)
-    
-    // If there's an onEdgeDataChange callback, call it
-    if (data?.onEdgeDataChange) {
-      data.onEdgeDataChange(id, updatedData)
-    }
+    data?.onEdgeDataChange?.(id, updatedData)
     
     setIsEditing(false)
   }
@@ -136,7 +108,7 @@ export function CustomEdge({
     const condition = data?.condition
     const priority = data?.priority
     
-    let info = []
+    const info = []
     
     if (condition?.type) {
       info.push(`Type: ${condition.type}`)
@@ -183,10 +155,13 @@ export function CustomEdge({
         d={edgePath}
         fill="none"
         stroke="transparent"
-        strokeWidth={20}
         onMouseEnter={() => setIsHovered(true)}
-        onMouseLeave={() => setIsHovered(false)}
-        style={{ cursor: 'pointer' }}
+        onMouseLeave={event => {
+          const next = event.relatedTarget
+          if (!(next instanceof Element && next.closest('[data-edge-label]'))) setIsHovered(false)
+        }}
+        onDoubleClick={handleBoxClick}
+        style={{ cursor: 'pointer', strokeWidth: 20, pointerEvents: 'stroke' }}
         className="react-flow__edge-path"
       />
       
@@ -209,6 +184,8 @@ export function CustomEdge({
       {(isHovered || isEditing) && (
         <EdgeLabelRenderer>
           <div
+            data-edge-label={id}
+            className="nodrag nopan text-gray-800"
             style={{
               position: 'absolute',
               transform: `translate(-50%, -50%) translate(${labelX}px,${labelY}px)`,
@@ -321,12 +298,14 @@ export function CustomEdge({
                     <label className="block text-gray-700 font-medium mb-1">
                       Output Key
                     </label>
-                    <input
-                      type="text"
+                    <select
+                      aria-label="Output Key"
                       value={outputKey}
                       onChange={(e) => setOutputKey(e.target.value)}
                       className="w-full px-2 py-1 border border-gray-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-500 text-xs"
-                    />
+                    >
+                      {[...new Set([...outputKeys, outputKey])].map(key => <option key={key}>{key}</option>)}
+                    </select>
                   </div>
 
                   {/* Input Key */}
@@ -334,12 +313,14 @@ export function CustomEdge({
                     <label className="block text-gray-700 font-medium mb-1">
                       Input Key
                     </label>
-                    <input
-                      type="text"
+                    <select
+                      aria-label="Input Key"
                       value={inputKey}
                       onChange={(e) => setInputKey(e.target.value)}
                       className="w-full px-2 py-1 border border-gray-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-500 text-xs"
-                    />
+                    >
+                      {[...new Set([...inputKeys, inputKey])].map(key => <option key={key}>{key}</option>)}
+                    </select>
                   </div>
 
                   {/* Save Button */}

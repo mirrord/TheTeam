@@ -98,6 +98,7 @@ def create_app(config=None):
     # Register blueprints
     from theteam.api import (
         agents,
+        apps,
         flowcharts,
         chat,
         system,
@@ -106,7 +107,11 @@ def create_app(config=None):
         eval as eval_api,
     )
 
+    from theteam.services.app_runs import AppRuns
+
+    app.extensions["app_runs"] = AppRuns()
     app.register_blueprint(agents.bp)
+    app.register_blueprint(apps.bp)
     app.register_blueprint(flowcharts.bp)
     app.register_blueprint(chat.bp)
     app.register_blueprint(system.bp)

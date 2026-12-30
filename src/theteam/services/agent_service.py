@@ -4,10 +4,41 @@ Agent service - manages agent configurations and operations.
 
 import logging
 from pathlib import Path
-from typing import Optional
+from typing import Optional, TYPE_CHECKING
 import yaml
 
+if TYPE_CHECKING:
+    from pithos.agent import Agent
+    from pithos.config_manager import ConfigManager
+
 logger = logging.getLogger(__name__)
+
+
+def configure_agent_tools(
+    agent: "Agent",
+    config: dict,
+    cm: "ConfigManager",
+    override: Optional[list[str]] = None,
+) -> None:
+    """Apply YAML tool settings or the WebGUI's explicit tool selection."""
+    tools = config.get("tools")
+    settings = tools if isinstance(tools, dict) else {}
+    allowed = override if override is not None else tools
+    if isinstance(allowed, list):
+        if not allowed:
+            return
+        if not all(isinstance(name, str) for name in allowed):
+            raise ValueError("Tool names must be strings")
+    elif settings.get("enabled") is True:
+        allowed = None
+    else:
+        return
+    agent.enable_tools(
+        cm,
+        auto_loop=settings.get("auto_loop", config.get("tool_auto_loop", False)),
+        max_iterations=int(settings.get("max_iterations", config.get("tool_max_iterations", 5))),
+        allowed_tools=allowed,
+    )
 
 
 class AgentService:

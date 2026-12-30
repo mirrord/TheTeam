@@ -50,8 +50,26 @@ body {
   pointer-events: all !important;
 }
 
-.react-flow__edge-path {
-  stroke-width: 2;
+.react-flow__handle.node-port {
+  width: 14px;
+  height: 14px;
+  background: #60a5fa;
+  border: 2px solid #1f2937;
+  z-index: 1;
+}
+
+.react-flow__handle.node-port.target {
+  left: -9px;
+}
+
+.react-flow__handle.node-port.source {
+  right: -9px;
+  background: #34d399;
+}
+
+.react-flow__handle.node-port:hover,
+.react-flow__handle.node-port.connecting {
+  border-color: white;
 }
 
 .react-flow__nodes {

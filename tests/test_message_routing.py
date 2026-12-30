@@ -10,6 +10,45 @@ class TestMessageBasedExecution:
     """Test message-based flowchart execution."""
 
     @patch("pithos.flowchart.ConfigManager")
+    def test_implicit_prompt_ports_wait_only_for_connected_variables(self, mock_config):
+        config = {
+            "start_node": "a",
+            "nodes": {
+                "a": {"type": "chatinput"},
+                "b": {"type": "prompt", "prompt": "{one} {two}", "static_inputs": {"two": "2"}},
+            },
+            "edges": [{"from": "a", "to": "b", "input_key": "one"}],
+        }
+        flow = Flowchart.from_dict(config, mock_config)
+        state = flow.message_router.node_states["b"]
+        state.receive_message(Message(data="1", input_key="one"))
+        assert state.is_ready()
+        assert "inputs" not in config["nodes"]["b"]
+
+    @patch("pithos.flowchart.ConfigManager")
+    def test_static_inputs_only_supply_unwired_ports(self, mock_config):
+        flow = Flowchart(mock_config)
+        flow.add_node("start", type="textparse", extraction={})
+        flow.add_node(
+            "merge",
+            type="prompt",
+            prompt="{question} {language} {tone}",
+            inputs=["question", "language"],
+            static_inputs={"question": "fallback", "language": "French", "tone": "brief"},
+        )
+        flow.add_edge("start", "merge", AlwaysCondition, input_key="question")
+        flow._initialize_message_routing()
+        state = flow.message_router.node_states["merge"]
+        assert not state.is_ready()
+        state.receive_message(Message(data="hello", input_key="question"))
+        assert state.is_ready()
+        node = flow.graph.nodes["merge"]["nodeobj"]
+        context = node._build_context_from_messages(state)
+        assert node._execute(context)["formatted_prompt"] == "hello French brief"
+        state.reset()
+        assert not state.is_ready()
+
+    @patch("pithos.flowchart.ConfigManager")
     def test_message_creation(self, mock_config):
         """Test creating messages."""
         msg = Message(
@@ -210,8 +249,8 @@ class TestMessageBasedExecution:
         """Test that message routing settings are preserved in serialization."""
         flow = Flowchart(mock_config)
 
-        flow.add_node("node1", type="prompt", prompt="Test", extraction={})
-        flow.add_node("node2", type="prompt", prompt="Test2", extraction={})
+        flow.add_node("node1", type="prompt", prompt="Test", outputs=["out1"])
+        flow.add_node("node2", type="prompt", prompt="Test2", inputs=["in1"], outputs=[])
         flow.add_edge(
             "node1", "node2", AlwaysCondition, output_key="out1", input_key="in1"
         )
@@ -226,6 +265,9 @@ class TestMessageBasedExecution:
 
         # Deserialize
         flow2 = Flowchart.from_dict(data, mock_config)
+        assert flow2.graph.nodes["node1"]["nodeobj"].output_keys == ["out1"]
+        assert flow2.graph.nodes["node2"]["nodeobj"].required_inputs == ["in1"]
+        assert flow2.graph.nodes["node2"]["nodeobj"].output_keys == []
 
     @patch("pithos.flowchart.ConfigManager")
     def test_backward_compatibility(self, mock_config):

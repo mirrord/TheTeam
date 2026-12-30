@@ -173,6 +173,9 @@ class FlowNode:
         # Message-based execution
         self.required_inputs: list[str] = kwargs.get("inputs", ["default"])
         self.output_keys: list[str] = kwargs.get("outputs", ["default"])
+        self.static_inputs: dict[str, Any] = kwargs.get("static_inputs", {})
+        if not isinstance(self.static_inputs, dict):
+            raise ValueError("static_inputs must be a mapping of names to values")
 
     def execute_with_messages(
         self, input_state: "NodeInputState", message_router: Optional[Any] = None
@@ -229,6 +232,11 @@ class FlowNode:
         # Extract data from all input messages
         for key, message in input_state.received_inputs.items():
             context[key] = message.data
+
+        for key, value in self.static_inputs.items():
+            if key == "current_input" and "default" in input_state.received_inputs:
+                continue
+            context.setdefault(key, value)
 
         # Alias the default input port as ``current_input`` so that prompt
         # templates using ``{current_input}`` resolve correctly without
@@ -391,8 +399,11 @@ class FlowNode:
         d = {
             k: v
             for k, v in self.__dict__.items()
-            if not k.startswith("_") and not callable(v) and v
+            if k not in ("required_inputs", "output_keys")
+            and not k.startswith("_") and not callable(v) and v
         }
+        d["inputs"] = self.required_inputs
+        d["outputs"] = self.output_keys
         d["type"] = self.__class__.__name__.lower()[
             :-4
         ]  # lowercase class name without 'Node'
@@ -693,7 +704,10 @@ class ToolCallNode(FlowNode):
                 raise RuntimeError("Tool execution not available")
         else:
             # Execute tool
-            result = tool_executor.run(cmd, tool_registry)
+            if "agent" in context:
+                result = tool_executor.run(cmd, tool_registry, context={"agent": context["agent"]})
+            else:
+                result = tool_executor.run(cmd, tool_registry)
 
             # Build result dict
             tool_result = {

@@ -1,4 +1,4 @@
-import { Handle, Position } from 'reactflow'
+import { NodePorts } from './NodePorts'
 import { MessageCircle, Play, Edit } from 'lucide-react'
 import { useState } from 'react'
 
@@ -56,25 +56,7 @@ export function ChatInputNode({ data }: { data: ChatInputNodeData }) {
         </div>
       )}
 
-      {/* Show output variable name on hover */}
-      {isHovered && (
-        <div className="absolute right-0 top-1/2 -translate-y-1/2 translate-x-full pl-2">
-          <div className="text-xs text-green-400 whitespace-nowrap">
-            {data.save_to || 'user_input'}
-          </div>
-        </div>
-      )}
-
-      {/* Output handle for user input */}
-      <Handle
-        type="source"
-        position={Position.Right}
-        id="output"
-        style={{
-          background: '#10b981',
-        }}
-        title={data.save_to || 'user_input'}
-      />
+      <NodePorts data={data} />
     </div>
   )
 }

@@ -13,6 +13,83 @@ TheTeam provides a modern, React-based web interface that allows you to:
 
 The interface is built with production-ready features including robust WebSocket communication with automatic reconnection and real-time updates.
 
+## WebGUI apps
+
+The **Development** tab opens the existing editor, chat, agent configuration,
+databases, and benchmarks. Existing links (such as `/flowcharts` and `/chat`)
+continue to work.
+
+The included apps are:
+
+| App | Input | Result |
+| --- | --- | --- |
+| Coding Harness | A coding task | Harness step progress, interactive approvals, workspace and final report |
+| Story Writer | A premise and optional constraints | A draft from the existing craft-writing workflow |
+| Web Researcher | A research question | A report and citations from the configured research workflow |
+| Image Generator | An image prompt | A PNG preview and download from the configured image backend |
+
+These pages use the same local models, tool settings, and optional dependencies
+as their command-line equivalents. Configure the image backend before using
+Image Generator. Its settings are reloaded on the next run after changing
+the image configuration. Coding Harness uses the configured workspace policy
+and the actual coding loop rather than chatting directly with the subagent.
+Completed coding and agent exchanges are saved in Development Chat.
+
+### Running and resuming apps
+
+Each browser tab keeps drafts and the latest run ID per app in session
+storage. After the server accepts a run, switching apps or refreshing the
+page reconnects to it without submitting again. Output and pending approvals
+stay on the running server, not in browser storage. An amber dot marks a
+running app. Approvals appear even when another app is open and time out
+as denials after 30 seconds. A late or repeated approval cannot answer a
+different request.
+
+**Cancel run** stops at the next safe step. A model call, command, or image
+generation already in progress may finish first. Cancellation does not undo
+edits or other completed actions. The server allows eight concurrent app
+runs and keeps the latest 32 finished runs when admitting new work. Restarting
+the server clears this run history. If a run has expired, its draft remains
+available for manual resubmission.
+
+### Promoting an agent or flowchart
+
+Edit [`configs/apps.yaml`](../configs/apps.yaml) in the active configuration
+directory (`PITHOS_CONFIG_DIR`, if set), then reload the WebGUI. Entries appear
+in file order. Use `[]` for a Development-only setup.
+
+```yaml
+- id: review-assistant
+  label: Review Assistant
+  kind: agent
+  target: reviewer
+- id: reflection
+  label: Reflection
+  kind: flowchart
+  target: simple_reflect
+  agent: reviewer
+```
+
+Use a unique `id` beginning with a letter or digit, followed by letters,
+digits, underscores or hyphens. The `target` is the YAML filename without
+`.yaml` in the active configuration directory's `agents` or `flowcharts`
+subdirectory. Omit `page` for a standard text-input run page. Invalid entries
+are reported without hiding valid apps. YAML syntax errors still require
+fixing the file before it can be loaded.
+
+A promoted flowchart receives the text as its initial input. Named agent
+nodes use the corresponding local agent configurations. For `prompt` or
+`toolcall` nodes, set `agent` explicitly as above. Tool nodes require that
+agent to have tools enabled. Both explicit tool lists and nested `tools`
+settings are supported. Promote only trusted local workflows. App runs use
+the configured tool policies and present required approvals in the WebGUI.
+
+The app API accepts `POST /api/v1/apps/<id>/run` with a JSON `prompt` and
+optional story `constraints`. The 202 response contains a run `id`. Poll
+`GET /api/v1/apps/runs/<run_id>` for progress and results. Under that run URL,
+`POST /confirm` takes `request_id` and boolean `approved`, `POST /cancel`
+requests cancellation, and `GET /image` returns only that run's PNG.
+
 ## Architecture
 
 ### Backend (Flask + SocketIO)
@@ -151,12 +228,12 @@ The flowchart editor provides a visual interface for creating and managing agent
 
 **Workflow:**
 1. Select or create a flowchart from the sidebar
-2. Add nodes by dragging from the node palette
-3. Connect nodes by dragging between connection points
-4. Hover over nodes to see variable names
-5. Click edit button on nodes to modify parameters
-6. Click edge type labels to change edge types
-7. Save the flowchart
+2. Click a node in the palette to add it; drag the node body to reposition it
+3. Drag a green output on the right to a blue input on the left
+4. Enter static values for unconnected prompt variables as needed
+5. Hover over an edge and click its label to edit the condition, priority, or ports
+6. Save the edge changes
+7. Save the flowchart to persist the graph before execution or export
 8. Execute and watch real-time progress
 
 **Node Types:**
@@ -169,8 +246,9 @@ The flowchart editor provides a visual interface for creating and managing agent
 **Node Features:**
 - Modern styling with hover effects and transitions
 - Edit button (top-right) appears on hover
-- Input variable names shown on left side when hovering (aligned precisely with handles)
-- Output variable names shown on right side when hovering
+- Each input and output has its own labeled row. Nodes without saved positions are placed after sizing.
+- YAML `inputs` and `outputs` declare routing ports. Without `inputs`, prompts also offer their template variables as connection targets. With explicit `inputs`, other variables are static fields, not extra required ports.
+- `static_inputs` supplies fallback values. Connected ports wait for messages, and received values override fallbacks. Clearing a field removes the fallback.
 - Color-coded connection handles
 - Enhanced shadows and border highlights on hover
 - Dynamic sizing: nodes automatically expand to accommodate multiple input variables
@@ -191,7 +269,7 @@ Edges are automatically color-coded based on their condition type. When loading 
 - Type label hidden by default
 - Hover over edge to see type label
 - 20px padded hover area for easier interaction
-- Click type label to cycle through edge types
+- Click the label to edit the edge. Save writes the current top-level `edges` list with `from`, `to`, `input_key`, `output_key`, conditions and priorities. Legacy `next` connections are imported when `edges` is absent.
 - Edge thickness increases on hover (2px default, 3px on hover)
 - Smooth color transitions
 

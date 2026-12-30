@@ -1132,6 +1132,7 @@ class Agent(ABC):
         config_manager: ConfigManager,
         auto_loop: bool = False,
         max_iterations: int = 5,
+        allowed_tools: Optional[list[str]] = None,
     ) -> None:
         """Enable tool calling for this agent.
 
@@ -1143,6 +1144,7 @@ class Agent(ABC):
             config_manager: ConfigManager for loading tool configurations.
             auto_loop: Whether to automatically continue conversation after tool execution.
             max_iterations: Maximum number of tool calling iterations to prevent loops.
+            allowed_tools: Restrict both dispatch and the generated prompt to these tools.
         """
         from ..tools.cli_provider import CLIToolProvider
         from ..tools.flowchart_tool import FlowchartToolExecutor
@@ -1273,6 +1275,11 @@ class Agent(ABC):
                 pass  # optional feature — silently skip if deps are missing
 
         self.tool_registry = ToolRegistry(config_manager, providers=providers)
+        if allowed_tools is not None:
+            self.tool_registry.tools = {
+                name: meta for name, meta in self.tool_registry.tools.items()
+                if name in allowed_tools
+            }
         self.tool_executor = ToolExecutor(confirm_callback=self.tool_confirm_callback)
         self.tools_enabled = True
         self.tool_auto_loop = auto_loop

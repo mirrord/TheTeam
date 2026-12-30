@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, Callable, Optional
 
 from .extractor import chunk_text, extract_main_text, filter_outlinks
 from .fetcher import Fetcher, host_of, in_whitelist
@@ -48,12 +48,14 @@ class ResearchLoop:
         fetcher: Fetcher,
         search: DuckDuckGoSearch,
         store: ExcerptStore,
+        on_progress: Optional[Callable[[str], None]] = None,
     ) -> None:
         self.config = config
         self.agent = agent
         self.fetcher = fetcher
         self.search = search
         self.store = store
+        self._on_progress = on_progress
         self.pages_fetched: int = 0
         self.errors: list[str] = []
         self.visited: set[str] = set()
@@ -68,9 +70,13 @@ class ResearchLoop:
     def run(self, inquiry: str) -> ExcerptStore:
         """Execute the loop and return the populated :class:`ExcerptStore`."""
         self._seed(inquiry)
+        if self._on_progress:
+            self._on_progress("Preparing research")
         self._prime_subagent(inquiry)
 
         for round_idx in range(self.config.max_iterations):
+            if self._on_progress:
+                self._on_progress(f"Research round {round_idx + 1}")
             if self.pages_fetched >= self.config.max_pages:
                 logger.debug("page budget exhausted at round %d", round_idx)
                 break
@@ -101,6 +107,8 @@ class ResearchLoop:
 
             stop_requested = False
             for action in actions:
+                if self._on_progress:
+                    self._on_progress(f"Research: {action.op}")
                 if self.pages_fetched >= self.config.max_pages:
                     break
                 if action.op == "fetch" and action.url:
@@ -123,6 +131,8 @@ class ResearchLoop:
     def _seed(self, inquiry: str) -> None:
         """Seed candidate URLs with one per-domain search."""
         for domain in self.config.domains:
+            if self._on_progress:
+                self._on_progress(f"Searching {domain}")
             try:
                 results = self.search.query(
                     domain, inquiry, n=self.config.search_results_per_domain

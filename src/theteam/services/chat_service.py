@@ -200,13 +200,18 @@ class ChatService:
             return conversation.to_dict()
 
     def create_conversation(
-        self, agent_id: Optional[str] = None, title: Optional[str] = None
+        self,
+        agent_id: Optional[str] = None,
+        title: Optional[str] = None,
+        *,
+        exchange: Optional[tuple[str, str]] = None,
     ) -> str:
         """Create a new conversation.
 
         Args:
             agent_id: Optional agent identifier for this conversation.
             title: Optional conversation title.
+            exchange: Completed app prompt and response to record without re-running.
 
         Returns:
             Created conversation ID.
@@ -217,13 +222,17 @@ class ChatService:
         if not title:
             title = f"Conversation {datetime.now().strftime('%Y-%m-%d %H:%M')}"
 
+        messages = []
+        if exchange is not None:
+            for role, text in zip(("user", "assistant"), exchange):
+                messages.append(Message(str(uuid.uuid4()), role, text, self._next_timestamp()))
         conversation = Conversation(
             id=conversation_id,
             title=title,
             agent_id=agent_id,
             created_at=timestamp,
-            updated_at=timestamp,
-            messages=[],
+            updated_at=messages[-1].timestamp if messages else timestamp,
+            messages=messages,
         )
 
         with self.lock:
@@ -336,7 +345,8 @@ class ChatService:
             client_id: Optional client identifier for socket events.
         """
         from pithos.agent import build_agent
-        from theteam.services.agent_service import AgentService
+        from pithos.config_manager import ConfigManager
+        from theteam.services.agent_service import AgentService, configure_agent_tools
         from theteam.api.socketio_handlers import emit_to_client
 
         try:
@@ -396,50 +406,13 @@ class ChatService:
             for msg in prior:
                 agent_ctx.add_message(Msg(role=msg.role, content=msg.content))
 
-            # Determine which tools (if any) should be available for this
-            # message. Per-conversation override wins over agent config.
-            agent_tools = config.get("tools")
-            if enabled_tools is not None:
-                effective_tools: Optional[List[str]] = list(enabled_tools)
-            elif isinstance(agent_tools, list):
-                effective_tools = list(agent_tools)
-            else:
-                effective_tools = None
-
-            if effective_tools:
-                try:
-                    from pithos.config_manager import ConfigManager as _CM
-
-                    agent.enable_tools(
-                        _CM(),
-                        auto_loop=bool(config.get("tool_auto_loop", False)),
-                        max_iterations=int(config.get("tool_max_iterations", 5)),
-                    )
-                    # Filter the registry to only the requested tools so the
-                    # system prompt and dispatch are limited accordingly.
-                    if agent.tool_registry is not None:
-                        allowed = set(effective_tools)
-                        agent.tool_registry.tools = {
-                            name: meta
-                            for name, meta in agent.tool_registry.tools.items()
-                            if name in allowed
-                        }
-                        # Re-apply tool prompt now that registry is filtered.
-                        agent._add_tool_prompt_to_contexts()
-                except Exception as exc:
-                    logger.warning(
-                        "Failed to enable tools for conversation %s: %s",
-                        conversation_id,
-                        exc,
-                    )
+            cm = ConfigManager()
+            configure_agent_tools(agent, config, cm, enabled_tools)
 
             # Apply inference flowchart if configured
             inference_cfg = config.get("inference")
             if inference_cfg is not None:
                 try:
-                    from pithos.config_manager import ConfigManager
-
-                    cm = ConfigManager()
                     agent.set_inference_flowchart(inference_cfg, cm)
                 except Exception as exc:
                     logger.warning(
@@ -455,11 +428,10 @@ class ChatService:
             # message id.  The callback pauses the eventlet greenlet and asks
             # the frontend for approval before each tool call.
             if socketio and client_id and agent.tool_executor is not None:
-                agent.tool_executor.confirm_callback = self._create_confirm_callback(
-                    socketio,
-                    client_id,
-                    conversation_id,
-                    assistant_message_id,
+                agent.set_tool_confirm_callback(
+                    self._create_confirm_callback(
+                        socketio, client_id, conversation_id, assistant_message_id
+                    )
                 )
 
             if socketio and client_id:

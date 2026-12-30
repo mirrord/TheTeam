@@ -87,10 +87,19 @@ class FlowchartService:
 
         # Get nodes and edges
         nodes = config.get("nodes", {})
-        edges = config.get("edges", [])
-
         if not nodes:
             return config
+
+        if "edges" not in config:
+            config["edges"] = []
+            for source, node in nodes.items():
+                targets = node.get("next", [])
+                if isinstance(targets, str):
+                    targets = [targets]
+                for target in targets:
+                    if target != "END":
+                        config["edges"].append({"from": source, "to": target})
+        edges = config["edges"]
 
         # Check for input and output nodes
         has_input = False
@@ -133,6 +142,7 @@ class FlowchartService:
                 "label": "Auto Input",
                 "prompt_message": "Enter your input:",
                 "save_to": "user_input",
+                "autoLayout": True,
                 "position": {"x": 50, "y": 50},  # Default position in top-left
             }
 
@@ -166,6 +176,7 @@ class FlowchartService:
                 "type": "chatoutput",
                 "label": "Auto Output",
                 "source": "current_input",
+                "autoLayout": True,
                 "position": {"x": max_x + 200, "y": 50},  # Position to right
             }
 

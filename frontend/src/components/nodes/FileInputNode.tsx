@@ -1,4 +1,4 @@
-import { Handle, Position } from 'reactflow'
+import { NodePorts } from './NodePorts'
 import { FileInput, Play, Edit } from 'lucide-react'
 import { useState } from 'react'
 
@@ -57,25 +57,7 @@ export function FileInputNode({ data }: { data: FileInputNodeData }) {
         </div>
       )}
 
-      {/* Show output variable name on hover */}
-      {isHovered && (
-        <div className="absolute right-0 top-1/2 -translate-y-1/2 translate-x-full pl-2">
-          <div className="text-xs text-teal-400 whitespace-nowrap">
-            {data.save_to || 'file_content'}
-          </div>
-        </div>
-      )}
-
-      {/* Output handle for file content */}
-      <Handle
-        type="source"
-        position={Position.Right}
-        id="output"
-        style={{
-          background: '#14b8a6',
-        }}
-        title={data.save_to || 'file_content'}
-      />
+      <NodePorts data={data} />
     </div>
   )
 }

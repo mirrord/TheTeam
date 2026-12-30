@@ -11,26 +11,16 @@ nodes:
     outputs: [default]
   
   CaptureQuestion:
-    type: textparse
-    extraction: {}
-    set:
-      original_question: '{current_input}'
+    type: chatinput
+    save_to: original_question
     inputs: [default]
     outputs: [default]
-  
+
   Reflect:
     type: prompt
     prompt: Reflect on your previous answer and decide if you want to change it.
     extraction: {}
     inputs: [default]  
-    outputs: [default]
-  
-  CaptureAnswer:
-    type: textparse
-    extraction: {}
-    set:
-      original_answer: '{current_input}'
-    inputs: [default]
     outputs: [default]
   
   Regenerate:
@@ -49,19 +39,19 @@ nodes:
     extraction: {}
     set:
       context: regen
-    inputs: [default]
+    inputs: [default, original_answer]
     outputs: [default]
 
 edges:
-  - from: Generate
-    to: CaptureQuestion
+  - from: CaptureQuestion
+    to: Generate
     condition:
       type: AlwaysCondition
     priority: 9
     output_key: default
     input_key: default
   
-  - from: CaptureQuestion
+  - from: Generate
     to: Reflect
     condition:
       type: AlwaysCondition
@@ -69,15 +59,15 @@ edges:
     output_key: default
     input_key: default
   
-  - from: Reflect
-    to: CaptureAnswer
+  - from: Generate
+    to: Regenerate
     condition:
       type: AlwaysCondition
     priority: 9
     output_key: default
-    input_key: default
+    input_key: original_answer
   
-  - from: CaptureAnswer
+  - from: Reflect
     to: Regenerate
     condition:
       type: AlwaysCondition
@@ -85,4 +75,4 @@ edges:
     output_key: default
     input_key: default
 
-start_node: Generate
+start_node: CaptureQuestion

@@ -1,4 +1,4 @@
-import { Handle, Position } from 'reactflow'
+import { NodePorts } from './NodePorts'
 import { FileOutput, Flag, Edit } from 'lucide-react'
 import { useState } from 'react'
 
@@ -37,25 +37,7 @@ export function FileOutputNode({ data }: { data: FileOutputNodeData }) {
         </button>
       )}
 
-      {/* Input handle */}
-      <Handle
-        type="target"
-        position={Position.Left}
-        id="input"
-        style={{
-          background: '#f97316',
-        }}
-        title="input"
-      />
 
-      {/* Show input variable name on hover */}
-      {isHovered && (
-        <div className="absolute left-0 top-1/2 -translate-y-1/2 -translate-x-full pr-2">
-          <div className="text-xs text-orange-400 whitespace-nowrap">
-            {data.source || 'current_input'}
-          </div>
-        </div>
-      )}
 
       <div className="flex items-center gap-2 mb-2">
         <FileOutput className="w-4 h-4 text-orange-400" />
@@ -78,16 +60,7 @@ export function FileOutputNode({ data }: { data: FileOutputNodeData }) {
         </div>
       )}
 
-      {/* Output handle for chaining */}
-      <Handle
-        type="source"
-        position={Position.Right}
-        id="output"
-        style={{
-          background: '#f97316',
-        }}
-        title="output"
-      />
+      <NodePorts data={data} />
     </div>
   )
 }

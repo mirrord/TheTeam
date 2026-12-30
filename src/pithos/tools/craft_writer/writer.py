@@ -7,7 +7,7 @@ import os
 import re
 import time
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from ...config_manager import ConfigManager
 from ..models import ToolMetadata, ToolResult
@@ -70,6 +70,7 @@ class CraftWriter:
         config: Optional[CraftWriteConfig] = None,
         agent_factory: Optional[Any] = None,
         memory_store: Optional[Any] = None,
+        on_progress: Optional[Callable[[str], None]] = None,
     ) -> None:
         """Initialise the writer.
 
@@ -88,6 +89,7 @@ class CraftWriter:
         self.config = config or self._load_config(config_manager)
         self._agent_factory = agent_factory
         self._memory_store = memory_store
+        self._on_progress = on_progress
 
     # ------------------------------------------------------------------
     # Public API
@@ -141,6 +143,8 @@ class CraftWriter:
 
         agent = self._build_agent()
 
+        if self._on_progress:
+            self._on_progress("Planning outline")
         outline = self._plan_outline(
             agent, request, num_sections, notes_by_dim, cfg, errors
         )
@@ -155,6 +159,8 @@ class CraftWriter:
                 agent, title, full_text, notes_by_dim, cfg, revision_passes, errors
             )
 
+        if self._on_progress:
+            self._on_progress("Finishing draft")
         story = CraftStory(
             title=title,
             premise=outline.premise,
@@ -253,7 +259,9 @@ class CraftWriter:
 
         sections: list[StorySection] = []
         story_so_far = ""
-        for planned in outline.sections:
+        for index, planned in enumerate(outline.sections, 1):
+            if self._on_progress:
+                self._on_progress(f"Drafting section {index} of {len(outline.sections)}")
             prompt = build_section_user_prompt(
                 title=title,
                 premise=outline.premise,
@@ -300,7 +308,9 @@ class CraftWriter:
         )
 
         text = draft_text
-        for _ in range(revision_passes):
+        for index in range(revision_passes):
+            if self._on_progress:
+                self._on_progress(f"Revision {index + 1} of {revision_passes}")
             prompt = build_revision_user_prompt(
                 title=title, draft_text=text, notes_text=notes_text
             )

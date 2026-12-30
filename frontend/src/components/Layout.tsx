@@ -15,7 +15,7 @@ export default function Layout() {
   ]
   
   return (
-    <div className="flex h-screen bg-gray-900 text-gray-100">
+    <div className="flex h-full bg-gray-900 text-gray-100">
       <ToastContainer />
       {/* Sidebar */}
       <div className="w-64 bg-gray-800 border-r border-gray-700 flex flex-col">

@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { Node, Edge } from 'reactflow'
 import { useFlowchartStore } from '../../store/flowchartStore'
+import { connectedEdge, loadGraph, portKeys, serializeGraph } from '../../store/flowchartGraph'
 
 const initialState = {
   flowcharts: [],
@@ -122,6 +123,33 @@ function mockGetFlowchartFetch(config: Record<string, any>) {
 }
 
 describe('getFlowchart — node conversion', () => {
+  it('separates prompt placeholders from declared ports and deduplicates implicit ones', () => {
+    const data = { type: 'prompt', prompt: '{input} {input} {default} {{literal}} {tone}' }
+    expect(portKeys(data).inputs).toEqual(['default', 'input', 'tone'])
+    expect(portKeys({ ...data, inputs: ['input'], outputs: [] })).toEqual({
+      inputs: ['input'], outputs: [], variables: ['input', 'default', 'tone'],
+    })
+  })
+
+  it('places measured nodes clear of existing positions and tall rows', async () => {
+    mockGetFlowchartFetch({
+      nodes: { a: { position: { x: 100, y: 100 } }, b: {}, c: {}, d: {}, e: {} },
+    })
+    await useFlowchartStore.getState().getFlowchart('fc-1')
+    const store = useFlowchartStore.getState()
+    store.onNodesChange(store.nodes.map(({ id }) => ({
+      id, type: 'dimensions', dimensions: { width: 340, height: 530 },
+    })))
+    const { nodes } = useFlowchartStore.getState()
+    expect(nodes[0].position).toEqual({ x: 100, y: 100 })
+    for (const [index, node] of nodes.entries()) {
+      for (const other of nodes.slice(index + 1)) {
+        expect(Math.abs(node.position.x - other.position.x) > 340 ||
+          Math.abs(node.position.y - other.position.y) > 530).toBe(true)
+      }
+    }
+  })
+
   it('creates one ReactFlow node per config node with the correct type', async () => {
     mockGetFlowchartFetch({
       start_node: 'node_a',
@@ -203,6 +231,69 @@ describe('getFlowchart — node conversion', () => {
 })
 
 describe('getFlowchart — edge conversion (top-level edges array)', () => {
+  it('keeps implicit prompt handles available after saving one connected variable', () => {
+    const config = { name: 'implicit', nodes: { a: { type: 'custom' }, b: { type: 'prompt', prompt: '{one} {two}' } } }
+    const { nodes } = loadGraph(config)
+    const edge = connectedEdge({ source: 'a', target: 'b', sourceHandle: 'output', targetHandle: 'in:one' })
+    const saved = serializeGraph(config, nodes, [edge])
+    expect(portKeys(loadGraph(saved).nodes[1].data).inputs).toEqual(['default', 'one', 'two'])
+  })
+
+  it('round-trips an edited graph without restoring removed routes or persisting UI fields', async () => {
+    const condition = { type: 'RegexCondition', pattern: 'ok' }
+    const config = {
+      name: 'roundtrip',
+      nodes: {
+        a: { type: 'toolcall', outputs: ['default', 'success'] },
+        b: { type: 'prompt', inputs: ['default', 'question'], static_inputs: { tone: 'brief' } },
+      },
+      edges: [
+        { from: 'a', to: 'b', condition, priority: 2 },
+        { from: 'a', to: 'b', priority: 3 },
+        { from: 'b', to: 'END' },
+      ],
+    }
+    mockGetFlowchartFetch(config)
+    await useFlowchartStore.getState().getFlowchart('fc-1')
+    const store = useFlowchartStore.getState()
+    const added = connectedEdge({ source: 'a', target: 'b', sourceHandle: 'out:success', targetHandle: 'in:question' })
+    store.setEdges([...store.edges, added])
+    store.onEdgesChange([{ type: 'remove', id: store.edges[1].id }])
+    store.setNodes([...store.nodes, { id: 'new', position: { x: 900, y: 0 }, data: { type: 'custom' } }])
+    const { nodes, edges } = useFlowchartStore.getState()
+    const saved = serializeGraph(config, nodes, edges)
+    expect(saved.edges).toEqual([
+      config.edges[0],
+      { from: 'a', to: 'b', output_key: 'success', input_key: 'question' },
+      config.edges[2],
+    ])
+    expect(saved.nodes.b).toMatchObject(config.nodes.b)
+    expect(saved.nodes.b).not.toHaveProperty('isEndNode')
+    expect(loadGraph(saved).edges[1]).toMatchObject({ sourceHandle: 'out:success', targetHandle: 'in:question' })
+  })
+
+  it('binds named ports, including a literal input, and moves the endpoint on edit', async () => {
+    mockGetFlowchartFetch({
+      nodes: {
+        a: { type: 'toolcall', outputs: ['default', 'success'] },
+        b: { type: 'agentprompt', agent: 'writer', inputs: ['input', 'default'] },
+      },
+      edges: [{ from: 'a', to: 'b', output_key: 'success', input_key: 'input' }],
+    })
+    await useFlowchartStore.getState().getFlowchart('fc-1')
+    const { nodes, edges, updateEdgeData } = useFlowchartStore.getState()
+    expect(nodes[1].data).toMatchObject({ agent: 'writer', inputs: ['input', 'default'] })
+    expect(edges[0]).toMatchObject({ sourceHandle: 'out:success', targetHandle: 'in:input' })
+    updateEdgeData(edges[0].id, { input_key: 'default' })
+    expect(useFlowchartStore.getState().edges[0].targetHandle).toBe('input')
+  })
+
+  it('does not revive deleted edges from stale next fields', async () => {
+    mockGetFlowchartFetch({ nodes: { a: { next: 'b' }, b: {} }, edges: [] })
+    await useFlowchartStore.getState().getFlowchart('fc-1')
+    expect(useFlowchartStore.getState().edges).toHaveLength(0)
+  })
+
   it('creates one ReactFlow edge per YAML edge (excluding END targets)', async () => {
     mockGetFlowchartFetch({
       start_node: 'a',

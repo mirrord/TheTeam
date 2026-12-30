@@ -1102,9 +1102,15 @@ edges:
 
 TheTeam provides a modern web interface for managing agents, creating flowcharts visually, and interacting with LLMs in real-time.
 
+The **Development** tab contains the existing workspace. **Coding Harness**,
+**Story Writer**, **Web Researcher**, and **Image Generator** have dedicated
+run pages. Switch tabs or refresh to reconnect to a run while the server
+is running. See [WebGUI apps](docs/WEB_INTERFACE.md#webgui-apps) for run
+controls, approvals, and how to promote another agent or flowchart.
+
 ### Features
 
-- **Visual Flowchart Editor**: Interactive drag-and-drop interface using ReactFlow
+- **Visual Flowchart Editor**: Connect named input and output ports, set static prompt defaults, and save routing changes in the [ReactFlow editor](docs/WEB_INTERFACE.md#flowchart-editor).
   - Create and edit workflows visually with modern node styling
   - 5 edge types with color coding (default, conditional, loop, error, success)
   - Real-time execution visualization with node highlighting

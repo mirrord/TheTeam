@@ -382,7 +382,7 @@ class Flowchart:
             for pred in self.graph.predecessors(node_id):
                 for edge_data in self.graph[pred][node_id].values():
                     provided.add(edge_data.get("input_key", "default"))
-            missing = required - provided
+            missing = required - provided - node_obj.static_inputs.keys()
             if missing:
                 warnings.append(
                     f"Node '{node_id}' required inputs {sorted(missing)} "

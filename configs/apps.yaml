@@ -1,0 +1,20 @@
+- id: coding-harness
+  label: Coding Harness
+  kind: agent
+  target: code_harness
+  page: coding
+- id: story-writer
+  label: Story Writer
+  kind: tool
+  target: craft-write
+  page: story
+- id: web-researcher
+  label: Web Researcher
+  kind: tool
+  target: web-research
+  page: research
+- id: image-generator
+  label: Image Generator
+  kind: tool
+  target: prompt2image
+  page: image

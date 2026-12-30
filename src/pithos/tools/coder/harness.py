@@ -18,7 +18,7 @@ import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from ...config_manager import ConfigManager
 from ..registry import ToolRegistry
@@ -56,6 +56,7 @@ class CodeHarness:
         agent_factory: Optional[Any] = None,
         tool_config: Optional[dict] = None,
         confirm_callback: Optional[Any] = None,
+        on_progress: Optional[Callable[[str], None]] = None,
     ) -> None:
         self.config_manager = config_manager
         self.config = config or self._load_config(config_manager)
@@ -66,6 +67,7 @@ class CodeHarness:
         # falls back to loading ``tool_config.yaml`` itself.
         self._tool_config_override = tool_config
         self._confirm_callback = confirm_callback
+        self._on_progress = on_progress
 
     # ------------------------------------------------------------------
     # Public API
@@ -128,6 +130,8 @@ class CodeHarness:
         steps: list[StepRecord] = []
         self._loop(agent, env, prompt, steps, result)
 
+        if self._on_progress:
+            self._on_progress("Collecting coding results")
         result.steps = len(steps)
         try:
             result.diff = env.get_diff()
@@ -182,6 +186,8 @@ class CodeHarness:
             steps.append(record)
             step_index += 1
 
+            if self._on_progress:
+                self._on_progress(f"Step {step_index}: generating")
             try:
                 reply = agent.send(next_prompt) or ""
             except Exception as exc:
@@ -213,6 +219,8 @@ class CodeHarness:
             observations: list[str] = []
             submitted = False
             for action in actions:
+                if self._on_progress:
+                    self._on_progress(f"Step {step_index}: {action.kind}")
                 record.actions.append(action.raw.splitlines()[0] if action.raw else "")
                 if action.kind == "submit":
                     result.exit_status = ExitStatus.SUBMITTED

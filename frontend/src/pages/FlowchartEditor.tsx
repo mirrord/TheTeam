@@ -1,17 +1,15 @@
-import { useEffect, useState, useCallback } from 'react'
+import { useEffect, useState, useCallback, useMemo } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
 import ReactFlow, {
   Background,
   Controls,
   MiniMap,
-  useNodesState,
-  useEdgesState,
   Connection,
   useReactFlow,
-  Edge,
 } from 'reactflow'
 import 'reactflow/dist/style.css'
 import { useFlowchartStore } from '../store/flowchartStore'
+import { connectedEdge, serializeGraph } from '../store/flowchartGraph'
 import { useSocketStore } from '../store/socketStore'
 import { Play, Save, Download, Upload, Trash2, Plus, CheckCircle, XCircle } from 'lucide-react'
 import { nodeTypes } from '../components/nodes'
@@ -35,92 +33,57 @@ export default function FlowchartEditor() {
     importFromYaml,
     exportToYaml,
     executeFlowchart,
-    nodes: storeNodes,
-    edges: storeEdges,
+    nodes, edges, setNodes, setEdges, onNodesChange, onEdgesChange,
+    setCurrentFlowchart,
     updateEdgeData,
-    loading,
+    loading, error,
   } = useFlowchartStore()
   
   const { emit, on, off } = useSocketStore()
   const { fitView } = useReactFlow()
   
-  const [nodes, setNodes, onNodesChange] = useNodesState(storeNodes)
-  const [edges, setEdges, onEdgesChange] = useEdgesState(storeEdges)
+  const displayNodes = useMemo(() => {
+    const outgoing = new Set(edges.map(edge => edge.source))
+    return nodes.map(node => {
+      const isEndNode = !node.data.isStartNode && !outgoing.has(node.id)
+      const color = node.data.isStartNode ? '#22c55e' : isEndNode ? '#ef4444' : undefined
+      return {
+        ...node,
+        type: node.type && Object.prototype.hasOwnProperty.call(nodeTypes, node.type) ? node.type : 'custom',
+        data: { ...node.data, isEndNode },
+        style: { ...node.style, boxShadow: color && `0 0 10px ${color}` },
+      }
+    })
+  }, [nodes, edges])
+  const displayEdges = useMemo(() => edges.map(edge => ({
+    ...edge, data: { ...edge.data, onEdgeDataChange: updateEdgeData },
+  })), [edges, updateEdgeData])
   const [selectedFlowchart, setSelectedFlowchart] = useState<string | null>(id || null)
   const [executionId, setExecutionId] = useState<string | null>(null)
   const [executionStatus, setExecutionStatus] = useState<any>(null)
   
   useEffect(() => {
     fetchFlowcharts()
-  }, [])
+  }, [fetchFlowcharts])
   
   useEffect(() => {
+    setCurrentFlowchart(null)
+    setNodes([])
+    setEdges([])
     if (id && id !== 'new') {
       setSelectedFlowchart(id)
-      // Clear existing data before loading new flowchart
-      setNodes([])
-      setEdges([])
       getFlowchart(id)
-    } else if (id === 'new') {
-      // Initialize a new flowchart
+    } else {
       setSelectedFlowchart(null)
-      setNodes([])
-      setEdges([])
     }
-  }, [id])
-  
-  // Sync nodes first, then edges (nodes must exist before edges can connect them)
+  }, [id, getFlowchart, setCurrentFlowchart, setNodes, setEdges])
+
+  const ready = nodes.length > 0 && nodes.every(n => n.width && n.height && !n.data.autoLayout)
   useEffect(() => {
-    setNodes(storeNodes)
-  }, [storeNodes, setNodes])
-  
-  const handleEdgeTypeChange = useCallback((edgeId: string, newType: string) => {
-    setEdges((eds) =>
-      eds.map((edge) => {
-        if (edge.id === edgeId) {
-          return {
-            ...edge,
-            data: {
-              ...edge.data,
-              type: newType,
-            },
-          }
-        }
-        return edge
-      })
-    )
-  }, [setEdges])
-  
-  const handleEdgeDataChange = useCallback((edgeId: string, newData: any) => {
-    updateEdgeData(edgeId, newData)
-  }, [updateEdgeData])
-  
-  useEffect(() => {
-    // Only set edges after nodes are ready
-    if (storeEdges.length > 0 || nodes.length > 0) {
-      // Ensure all edges have the custom type and callback
-      const customEdges = storeEdges.map(edge => ({
-        ...edge,
-        type: edge.type || 'custom',
-        data: {
-          ...edge.data,
-          onEdgeTypeChange: handleEdgeTypeChange,
-          onEdgeDataChange: handleEdgeDataChange,
-        },
-      }))
-      setEdges(customEdges)
-    }
-  }, [storeEdges, nodes.length, setEdges, handleEdgeTypeChange, handleEdgeDataChange])
-  
-  // Fit view after edges are loaded
-  useEffect(() => {
-    if (edges.length > 0 && nodes.length > 0) {
-      // Delay fitView slightly to ensure edges are rendered
-      setTimeout(() => {
-        fitView({ padding: 0.2, duration: 200 })
-      }, 100)
-    }
-  }, [edges.length, nodes.length, fitView])
+    if (!ready) return
+    const frame = requestAnimationFrame(() => fitView({ padding: 0.2, duration: 200 }))
+    return () => cancelAnimationFrame(frame)
+  }, [ready, fitView])
   
   // WebSocket handlers for execution updates
   useEffect(() => {
@@ -133,8 +96,8 @@ export default function FlowchartEditor() {
     const handleNodeExecution = (data: any) => {
       if (data.execution_id === executionId) {
         // Highlight current node
-        setNodes((nds) =>
-          nds.map((node) => ({
+        setNodes(
+          useFlowchartStore.getState().nodes.map((node) => ({
             ...node,
             style: {
               ...node.style,
@@ -149,8 +112,8 @@ export default function FlowchartEditor() {
       if (data.execution_id === executionId) {
         setExecutionStatus({ ...data, status: 'completed' })
         // Clear node highlights
-        setNodes((nds) =>
-          nds.map((node) => ({
+        setNodes(
+          useFlowchartStore.getState().nodes.map((node) => ({
             ...node,
             style: { ...node.style, border: undefined },
           }))
@@ -167,65 +130,31 @@ export default function FlowchartEditor() {
       off('node_execution', handleNodeExecution)
       off('execution_complete', handleExecutionComplete)
     }
-  }, [executionId, on, off])
+  }, [executionId, on, off, setNodes])
   
   const onConnect = useCallback(
     (connection: Connection) => {
       if (!connection.source || !connection.target) return
       
-      const newEdge: Edge = {
-        id: `${connection.source}-${connection.target}-${Date.now()}`,
-        source: connection.source,
-        target: connection.target,
-        sourceHandle: connection.sourceHandle,
-        targetHandle: connection.targetHandle,
-        type: 'custom',
-        data: {
-          type: 'default',
-          onEdgeTypeChange: handleEdgeTypeChange,
-        },
-      }
-      setEdges((eds) => [...eds, newEdge])
+      setEdges([...edges, connectedEdge(connection)])
     },
-    [setEdges, handleEdgeTypeChange]
+    [edges, setEdges]
   )
-  
+
   const handleAddNode = useCallback((type: string, data: any) => {
     const newNode = {
       id: `${type}-${Date.now()}`,
       type,
-      position: { x: Math.random() * 400 + 100, y: Math.random() * 300 + 100 },
-      data,
+      position: { x: 0, y: 0 },
+      data: { ...data, autoLayout: true },
     }
-    setNodes((nds) => [...nds, newNode])
-  }, [setNodes])
+    setNodes([...nodes, newNode])
+  }, [nodes, setNodes])
   
   const handleSave = async () => {
     if (!selectedFlowchart || !currentFlowchart) return
     
-    // Convert ReactFlow nodes/edges back to flowchart config
-    const nodesConfig: Record<string, any> = {}
-    nodes.forEach((node) => {
-      nodesConfig[node.id] = {
-        type: node.type,
-        position: node.position,
-        ...node.data,
-      }
-    })
-    
-    // Add edges as 'next' connections
-    edges.forEach((edge) => {
-      if (!nodesConfig[edge.source].next) {
-        nodesConfig[edge.source].next = []
-      }
-      nodesConfig[edge.source].next.push(edge.target)
-    })
-    
-    const config = {
-      ...currentFlowchart,
-      nodes: nodesConfig,
-    }
-    
+    const config = serializeGraph(currentFlowchart, nodes, edges)
     await updateFlowchart(selectedFlowchart, config)
   }
   
@@ -370,6 +299,7 @@ export default function FlowchartEditor() {
           )}
         </div>
         
+        {error && <div role="alert" className="p-2 text-sm text-red-300">{error}</div>}
         {/* ReactFlow canvas with Node Menu */}
         <div className="flex-1 flex bg-gray-900">
           {/* Node Palette */}
@@ -380,8 +310,8 @@ export default function FlowchartEditor() {
             {selectedFlowchart || id === 'new' ? (
               <ReactFlow
                 key={selectedFlowchart || 'new-flowchart'}
-                nodes={nodes}
-                edges={edges}
+                nodes={displayNodes}
+                edges={displayEdges}
                 onNodesChange={onNodesChange}
                 onEdgesChange={onEdgesChange}
                 onConnect={onConnect}

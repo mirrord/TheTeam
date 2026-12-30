@@ -1,4 +1,4 @@
-import { Handle, Position } from 'reactflow'
+import { NodePorts } from './NodePorts'
 import { History, Play, Flag, Edit, Users } from 'lucide-react'
 import { useState } from 'react'
 
@@ -36,16 +36,6 @@ export function GetHistoryNode({ data }: { data: GetHistoryNodeData }) {
         </button>
       )}
       
-      {/* Input handle */}
-      <Handle
-        type="target"
-        position={Position.Left}
-        id="input"
-        style={{
-          background: '#3b82f6',
-        }}
-        title="input"
-      />
 
       <div className="flex items-center gap-2 mb-2">
         <History className="w-4 h-4 text-blue-400" />
@@ -77,35 +67,8 @@ export function GetHistoryNode({ data }: { data: GetHistoryNodeData }) {
           Save to: {data.save_to}
         </div>
       )}
-      
-      {/* Show input variable name on hover */}
-      {isHovered && (
-        <div className="absolute left-0 top-1/2 -translate-y-1/2 -translate-x-full pr-2">
-          <div className="text-xs text-blue-400 whitespace-nowrap">
-            input
-          </div>
-        </div>
-      )}
-      
-      {/* Show output variable name on hover */}
-      {isHovered && (
-        <div className="absolute right-0 top-1/2 -translate-y-1/2 translate-x-full pl-2">
-          <div className="text-xs text-green-400 whitespace-nowrap">
-            {data.save_to || 'agent_history'}
-          </div>
-        </div>
-      )}
 
-      {/* Output handle */}
-      <Handle
-        type="source"
-        position={Position.Right}
-        id="output"
-        style={{
-          background: '#10b981',
-        }}
-        title="output"
-      />
+      <NodePorts data={data} />
     </div>
   )
 }

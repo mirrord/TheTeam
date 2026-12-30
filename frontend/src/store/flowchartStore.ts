@@ -3,7 +3,8 @@
  */
 
 import { create } from 'zustand'
-import { Node, Edge } from 'reactflow'
+import { Node, Edge, OnNodesChange, OnEdgesChange, applyNodeChanges, applyEdgeChanges } from 'reactflow'
+import { edgeType, inputHandle, loadGraph, outputHandle, placeMeasuredNodes, Route } from './flowchartGraph'
 
 export interface Flowchart {
   id: string
@@ -19,7 +20,8 @@ export interface FlowchartConfig {
   name: string
   description?: string
   nodes: Record<string, any>
-  edges?: Array<{ source: string; target: string }>
+  edges?: Route[]
+  start_node?: string
   save_to_file?: boolean
 }
 
@@ -60,6 +62,8 @@ interface FlowchartState {
   
   setNodes: (nodes: Node[]) => void
   setEdges: (edges: Edge[]) => void
+  onNodesChange: OnNodesChange
+  onEdgesChange: OnEdgesChange
   setCurrentFlowchart: (flowchart: FlowchartConfig | null) => void
   updateNodeData: (nodeId: string, data: any) => void
   updateEdgeData: (edgeId: string, data: any) => void
@@ -92,178 +96,8 @@ export const useFlowchartStore = create<FlowchartState>((set, get) => ({
       const response = await fetch(`/api/v1/flowcharts/${id}`)
       if (!response.ok) throw new Error('Failed to fetch flowchart')
       const data = await response.json()
-      set({ currentFlowchart: data.flowchart.config, loading: false })
-      
-      // Convert to ReactFlow format
       const config = data.flowchart.config
-      
-      // Helper function to get the correct handle IDs based on node type
-      const getHandleIds = (nodeType: string) => {
-        switch (nodeType) {
-          case 'prompt':
-          case 'agentprompt':
-            return { source: 'response', target: 'input' }
-          case 'chatinput':
-          case 'fileinput':
-            // Input nodes only have source handles (they're start nodes)
-            return { source: 'output', target: 'input' }
-          case 'chatoutput':
-          case 'fileoutput':
-            // Output nodes only have target handles (they're end nodes)
-            return { source: 'output', target: 'input' }
-          case 'custom':
-          case 'toolcall':
-          case 'textparse':
-            return { source: 'output', target: 'input' }
-          default:
-            return { source: 'output', target: 'input' }
-        }
-      }
-      
-      // Mark start node
-      const startNode = config.start_node || null
-      
-      const nodes: Node[] = Object.entries(config.nodes || {}).map(([id, node]: [string, any], index) => {
-        const isStartNode = id === startNode
-        return {
-          id,
-          type: node.type || 'prompt',
-          position: node.position || { x: 100 + (index % 3) * 250, y: 100 + Math.floor(index / 3) * 150 },
-          data: {
-            label: id,
-            prompt: node.prompt,
-            custom_code: node.custom_code,
-            command: node.command,
-            save_to: node.save_to,
-            extraction: node.extraction,
-            set: node.set,
-            transform: node.transform,
-            type: node.type || 'prompt',
-            isStartNode,
-            static_inputs: node.static_inputs,
-          },
-          style: isStartNode ? {
-            border: '3px solid #22c55e',
-            boxShadow: '0 0 10px rgba(34, 197, 94, 0.5)',
-          } : undefined,
-        }
-      })
-      
-      const edges: Edge[] = []
-      
-      // Map condition types to edge display types
-      const getEdgeType = (conditionType?: string): string => {
-        if (!conditionType) return 'default'
-        
-        switch (conditionType) {
-          case 'RegexCondition':
-          case 'ContextCondition':
-          case 'CustomCondition':
-            return 'conditional'
-          case 'CountCondition':
-          case 'LoopCondition':
-            return 'loop'
-          case 'ErrorCondition':
-            return 'error'
-          case 'SuccessCondition':
-            return 'success'
-          case 'AlwaysCondition':
-          default:
-            return 'default'
-        }
-      }
-      
-      // Parse edges from the top-level edges array (YAML format)
-      if (config.edges && Array.isArray(config.edges)) {
-        config.edges.forEach((edge: any, idx: number) => {
-          const sourceNode = config.nodes[edge.from]
-          const targetNode = config.nodes[edge.to]
-          
-          if (sourceNode && targetNode && edge.to !== 'END') {
-            const sourceType = sourceNode.type || 'prompt'
-            const targetType = targetNode.type || 'prompt'
-            const handles = getHandleIds(sourceType)
-            const targetHandles = getHandleIds(targetType)
-            const edgeType = getEdgeType(edge.condition?.type)
-            
-            edges.push({
-              id: `edge-${edge.from}-${edge.to}-${idx}`,
-              source: edge.from,
-              target: edge.to,
-              sourceHandle: handles.source,
-              targetHandle: targetHandles.target,
-              type: 'custom',
-              animated: true,
-              data: {
-                type: edgeType,
-                condition: edge.condition,
-                priority: edge.priority,
-                output_key: edge.output_key,
-                input_key: edge.input_key,
-              },
-              label: edge.condition?.type || undefined,
-            })
-          }
-        })
-      }
-      
-      // Fall back to node.next format if no edges array
-      if (edges.length === 0) {
-        Object.entries(config.nodes || {}).forEach(([source, node]: [string, any]) => {
-          if (node.next) {
-            const targets = Array.isArray(node.next) ? node.next : [node.next]
-            targets.forEach((target: string, idx: number) => {
-              if (target !== 'END' && config.nodes[target]) {
-                const sourceType = node.type || 'prompt'
-                const targetNode = config.nodes[target]
-                const targetType = targetNode?.type || 'prompt'
-                const handles = getHandleIds(sourceType)
-                const targetHandles = getHandleIds(targetType)
-                
-                edges.push({
-                  id: `${source}-${target}-${idx}`,
-                  source,
-                  target,
-                  sourceHandle: handles.source,
-                  targetHandle: targetHandles.target,
-                  type: 'custom',
-                  animated: true,
-                  data: {
-                    type: 'default',
-                  },
-                })
-              }
-            })
-          }
-        })
-      }
-      
-      // Mark end nodes (nodes with no outgoing edges)
-      const nodesWithOutgoing = new Set(edges.map(e => e.source))
-      const updatedNodes = nodes.map(node => {
-        const isEndNode = !nodesWithOutgoing.has(node.id) && node.id !== startNode
-        if (isEndNode) {
-          return {
-            ...node,
-            data: { ...node.data, isEndNode: true },
-            style: {
-              ...node.style,
-              border: node.data.isStartNode ? node.style?.border : '3px solid #ef4444',
-              boxShadow: node.data.isStartNode ? node.style?.boxShadow : '0 0 10px rgba(239, 68, 68, 0.5)',
-            },
-          }
-        }
-        return node
-      })
-      
-      console.log(`Loaded flowchart ${id}:`, { 
-        nodeCount: updatedNodes.length, 
-        edgeCount: edges.length,
-        nodes: updatedNodes.map(n => n.id),
-        edges: edges.map(e => `${e.source}->${e.target}`)
-      })
-      
-      set({ nodes: updatedNodes, edges })
+      set({ currentFlowchart: config, loading: false, ...loadGraph(config) })
     } catch (error: any) {
       set({ error: error.message, loading: false })
     }
@@ -401,6 +235,10 @@ export const useFlowchartStore = create<FlowchartState>((set, get) => ({
 
   setNodes: (nodes: Node[]) => set({ nodes }),
   setEdges: (edges: Edge[]) => set({ edges }),
+  onNodesChange: changes => set(state => ({
+    nodes: placeMeasuredNodes(applyNodeChanges(changes, state.nodes)),
+  })),
+  onEdgesChange: changes => set(state => ({ edges: applyEdgeChanges(changes, state.edges) })),
   setCurrentFlowchart: (flowchart: FlowchartConfig | null) => set({ currentFlowchart: flowchart }),
   
   updateNodeData: (nodeId: string, data: any) => {
@@ -413,9 +251,18 @@ export const useFlowchartStore = create<FlowchartState>((set, get) => ({
   
   updateEdgeData: (edgeId: string, data: any) => {
     set((state) => ({
-      edges: state.edges.map((edge) =>
-        edge.id === edgeId ? { ...edge, data: { ...edge.data, ...data } } : edge
-      ),
+      edges: state.edges.map(edge => {
+        if (edge.id !== edgeId) return edge
+        const merged = { ...edge.data, ...data }
+        if (data.condition) merged.type = edgeType(data.condition.type)
+        const source = state.nodes.find(node => node.id === edge.source)
+        return {
+          ...edge,
+          sourceHandle: outputHandle(source?.data.type, merged.output_key),
+          targetHandle: inputHandle(merged.input_key),
+          data: merged,
+        }
+      }),
     }))
   },
 }))

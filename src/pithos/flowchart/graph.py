@@ -127,8 +127,20 @@ class FlowchartGraph:
         """Register every node's input requirements with the router."""
         for node_id in self.graph.nodes:
             node_obj = self.graph.nodes[node_id]["nodeobj"]
+            required = node_obj.required_inputs
+            if node_obj.static_inputs:
+                wired = {
+                    edge.get("input_key", "default")
+                    for _, _, edge in self.graph.in_edges(node_id, data=True)
+                }
+                # A wired port must still wait for its message. Even a fully
+                # static node needs a trigger, or it would run on every step.
+                required = [
+                    key for key in required
+                    if key in wired or key not in node_obj.static_inputs
+                ] or ["default"]
             router.register_node(
                 node_id=node_id,
-                required_inputs=node_obj.required_inputs,
+                required_inputs=required,
                 optional_inputs=[],
             )

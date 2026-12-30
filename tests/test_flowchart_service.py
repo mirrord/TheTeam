@@ -71,6 +71,25 @@ def sample_flowchart_config():
 class TestFlowchartService:
     """Test FlowchartService edge handling."""
 
+    def test_legacy_connections_survive_auto_io(self, temp_config_dir):
+        service = FlowchartService(config_dir=temp_config_dir)
+        chart_id = service.create_flowchart(
+            {
+                "name": "legacy",
+                "start_node": "a",
+                "nodes": {
+                    "a": {"type": "prompt", "next": "b"},
+                    "b": {"type": "prompt"},
+                },
+            }
+        )
+        config = service.get_flowchart(chart_id)["config"]
+        assert [(e["from"], e["to"]) for e in config["edges"]] == [
+            ("__auto_chat_input__", "a"),
+            ("a", "b"),
+            ("b", "__auto_chat_output__"),
+        ]
+
     def test_load_flowchart_with_edges(self, temp_config_dir, sample_flowchart_config):
         """Test loading a flowchart that has edges defined."""
         # Create a YAML file with edges

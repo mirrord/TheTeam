@@ -108,7 +108,7 @@ def register_handlers(socketio):
 
         if not conversation_id or not message:
             emit("error", {"message": "Missing conversation_id or message"})
-            return
+            return {"error": "Missing conversation_id or message"}
 
         try:
             message_id = chat_service.send_message(
@@ -128,10 +128,12 @@ def register_handlers(socketio):
                     "timestamp": datetime.now().isoformat(),
                 },
             )
+            return {"message_id": message_id}
 
         except Exception as e:
             logger.error(f"Error handling chat message: {e}", exc_info=True)
             emit("error", {"message": str(e)})
+            return {"error": str(e)}
 
     @socketio.on("execute_flowchart")
     def handle_execute_flowchart(data):

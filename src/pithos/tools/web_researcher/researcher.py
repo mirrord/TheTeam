@@ -6,8 +6,9 @@ import logging
 import os
 import re
 import time
+from concurrent.futures import CancelledError
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from ...config_manager import ConfigManager
 from ..models import ToolMetadata, ToolResult
@@ -53,6 +54,7 @@ class WebResearcher:
         config: Optional[WebResearchConfig] = None,
         agent_factory: Optional[Any] = None,
         editor_agent_factory: Optional[Any] = None,
+        on_progress: Optional[Callable[[str], None]] = None,
     ) -> None:
         """Initialise the researcher.
 
@@ -72,6 +74,7 @@ class WebResearcher:
         self.config = config or self._load_config(config_manager)
         self._agent_factory = agent_factory
         self._editor_agent_factory = editor_agent_factory
+        self._on_progress = on_progress
 
     # ------------------------------------------------------------------
     # Public API
@@ -128,6 +131,16 @@ class WebResearcher:
             similarity_threshold=cfg.dedup_similarity,
         )
 
+        def progress(detail: str) -> None:
+            if not self._on_progress:
+                return
+            try:
+                self._on_progress(detail)
+            except CancelledError:
+                if not cfg.keep_collection:
+                    store.cleanup()
+                raise
+
         # Seed with any extra URLs the caller provided up front.
         loop = ResearchLoop(
             config=WebResearchConfig(**{**cfg.__dict__, "domains": domains}),
@@ -135,6 +148,7 @@ class WebResearcher:
             fetcher=fetcher,
             search=search,
             store=store,
+            on_progress=progress,
         )
         for url in request.extra_seed_urls or []:
             if url not in loop.candidates:
@@ -142,10 +156,13 @@ class WebResearcher:
 
         try:
             loop.run(request.inquiry)
+        except CancelledError:
+            raise
         except Exception as exc:
             logger.exception("research loop crashed")
             loop.errors.append(f"loop crashed: {exc}")
 
+        progress("Preparing report")
         excerpts = store.all()
         summary, ordered_sources = synthesize(
             inquiry=request.inquiry,
@@ -160,6 +177,7 @@ class WebResearcher:
         original_summary = None
         editor_stats: dict[str, Any] = {}
         if cfg.verify_citations and ordered_sources:
+            progress("Verifying citations")
             editor_started = time.time()
             try:
                 editor_agent = self._build_editor_agent()
@@ -204,6 +222,7 @@ class WebResearcher:
                     "editor_duration_seconds": round(time.time() - editor_started, 2),
                 }
 
+        progress("Finishing report")
         # Cleanup the per-run collection unless the operator wants it kept.
         if not cfg.keep_collection:
             store.cleanup()

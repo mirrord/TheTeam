@@ -142,21 +142,39 @@ class FlowchartSerializer:
         """
         from .flowchart import Flowchart
 
+        nodes = data.get("nodes", {})
+        edges = data.get("edges", [])
+        # Implicit prompt variables become required only when wired. Do not
+        # turn unwired placeholders (e.g. shared context) into dependencies.
+        incoming: dict[str, list[str]] = {}
+        for edge in edges:
+            if isinstance(edge, dict) and isinstance(edge.get("to"), str):
+                keys = incoming.setdefault(edge["to"], [])
+                key = edge.get("input_key", "default")
+                if key not in keys:
+                    keys.append(key)
+        nodes = {
+            name: {**node, "inputs": incoming[name]}
+            if isinstance(node, dict)
+            and node.get("type") in ("prompt", "agentprompt")
+            and "inputs" not in node
+            and name in incoming
+            else node
+            for name, node in nodes.items()
+        }
         if validate:
-            nodes = data.get("nodes", {})
-            edges = data.get("edges", [])
             start_node = data.get("start_node")
             validate_flowchart(nodes, edges, start_node, strict=False)
 
         flowchart = Flowchart(config_manager)
         condition_manager = flowchart.condition_manager
-        for node_name, node_dict in data.get("nodes", {}).items():
+        for node_name, node_dict in nodes.items():
             flowchart.add_node(node_name, **node_dict)
 
         if "start_node" in data:
             flowchart.set_start_node(data["start_node"])
 
-        for edge in data["edges"]:
+        for edge in edges:
             condition_dict = edge.get("condition", {"type": "AlwaysCondition"})
             cond_type = condition_dict.get("type", "AlwaysCondition")
             condition = condition_manager.get_registered_condition(
